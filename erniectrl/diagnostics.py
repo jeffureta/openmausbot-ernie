@@ -25,7 +25,7 @@ _REDACTOR = PiiRedactor()
 _SECRET_FLAGS = {"--api-key", "--password", "--token", "--refresh-token"}
 
 _CATEGORY_HINTS: dict[str, str] = {
-    "auth": "Verify your credentials with `erniectrl doctor` or re-run `erniectrl auth`.",
+    "auth": "Run `erniectrl auth login` (or `erniectrl auth configure --account <num> --api-key <key>`) and verify with `erniectrl doctor`.",
     "timeout": "The request timed out. Retry shortly or check network/browser responsiveness.",
     "transport": "Check network connectivity or switch transport mode (`--transport api|browser`).",
     "validation": "Check the command arguments and input values, then retry.",
@@ -177,8 +177,20 @@ def build_diagnostic_report(
         cause_raw = f"{type(exc).__name__}: {exc}"
     root_cause = _REDACTOR.redact(cause_raw)
 
-    hint = _REDACTOR.redact(_CATEGORY_HINTS.get(category, _CATEGORY_HINTS["internal"]))
     context = _build_context(config)
+    raw_hint = _CATEGORY_HINTS.get(category, _CATEGORY_HINTS["internal"])
+    if category == "auth":
+        if context["profile_exists"] and not context["config_exists"] and not context["profile_locked"]:
+            raw_hint = (
+                "An existing Chrome profile was found without config.json. "
+                "Run `erniectrl auth recover` or `erniectrl auth login`, or inspect with `erniectrl doctor`."
+            )
+        elif context["profile_exists"] and context["profile_locked"]:
+            raw_hint = (
+                "Close running Chrome instances locking the profile, then run `erniectrl auth recover` "
+                "or `erniectrl auth login`, and verify with `erniectrl doctor`."
+            )
+    hint = _REDACTOR.redact(raw_hint)
     copy_paste_report = _render_copy_paste_report(
         error_id=error_id,
         timestamp=timestamp,

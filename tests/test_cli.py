@@ -206,6 +206,58 @@ class TestCli(unittest.TestCase):
         self.assertNotIn(secret, res["copy_paste_report"])
         self.assertIn("[REDACTED]", res["copy_paste_report"])
 
+    def test_auth_recover_dispatches_to_recover_browser_session(self) -> None:
+        with patch(
+            "erniectrl.cli.ErnieService.recover_browser_session",
+            return_value={
+                "account_number": "A-DEMO0001",
+                "transport": "auto",
+                "auth_method": "browser_session",
+                "recovered": True,
+                "has_refresh_token": True,
+            },
+        ) as mock_rec:
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                code = main([
+                    "--data-dir", self.data_dir, "--json",
+                    "auth", "recover", "--channel", "chrome", "--account", "A-DEMO0001", "--transport", "api",
+                ])
+        self.assertEqual(code, 0)
+        res = json.loads(buf.getvalue())
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["data"]["recovered"])
+        mock_rec.assert_called_once_with(channel="chrome", account_number="A-DEMO0001", transport="api")
+
+    def test_offline_explain_bill_with_populated_db_and_no_config(self) -> None:
+        from erniectrl.models import BillStatement
+        from erniectrl.store import SQLiteStore
+
+        db_path = Path(self.data_dir) / "ernie.db"
+        store = SQLiteStore(db_path)
+        try:
+            store.upsert_bill(
+                BillStatement(
+                    statement_id="STMT-OFFLINE-1",
+                    account_number="A-DEMO0001",
+                    period_start="2026-01-01",
+                    period_end="2026-01-31",
+                    amount_pence=9500,
+                    issued_at="2026-02-01T00:00:00Z",
+                )
+            )
+        finally:
+            store.close()
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = main(["--data-dir", self.data_dir, "--json", "explain", "bill"])
+        self.assertEqual(code, 0)
+        res = json.loads(buf.getvalue())
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["data"]["cached_offline"])
+        self.assertIn("headline", res["data"])
+
 
 if __name__ == "__main__":
     unittest.main()

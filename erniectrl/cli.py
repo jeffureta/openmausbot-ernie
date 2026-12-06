@@ -75,6 +75,10 @@ def _build_parser() -> argparse.ArgumentParser:
     auth_browser.add_argument("--channel", default=None)
     auth_browser.add_argument("--account", default="")
     auth_browser.add_argument("--transport", choices=["auto", "api", "mock"], default="auto")
+    auth_recover = auth_sub.add_parser("recover", help="Recover session from existing Chrome profile")
+    auth_recover.add_argument("--channel", default=None)
+    auth_recover.add_argument("--account", default="")
+    auth_recover.add_argument("--transport", choices=["auto", "api", "mock"], default="auto")
     auth_sub.add_parser("logout", help="Clear stored credentials")
 
     # sync
@@ -235,6 +239,12 @@ def _dispatch(args: argparse.Namespace, service: ErnieService) -> Any:
         if args.auth_cmd == "browser-login":
             return service.browser_login(
                 timeout_seconds=args.timeout,
+                channel=args.channel,
+                account_number=args.account,
+                transport=args.transport,
+            )
+        if args.auth_cmd == "recover":
+            return service.recover_browser_session(
                 channel=args.channel,
                 account_number=args.account,
                 transport=args.transport,

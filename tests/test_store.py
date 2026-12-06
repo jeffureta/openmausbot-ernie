@@ -144,6 +144,53 @@ class TestSQLiteStore(unittest.TestCase):
         self.assertEqual(len(logs), 1)
         self.assertEqual(logs[0].action, "draft_created")
 
+    def test_get_latest_account_number(self):
+        self.assertIsNone(self.store.get_latest_account_number())
+
+        # Bills-only fallback -> latest by issued_at
+        self.store.upsert_bill(
+            BillStatement(
+                statement_id="STMT-001",
+                account_number="A-OLD0001",
+                period_start="2026-01-01",
+                period_end="2026-01-31",
+                amount_pence=5000,
+                issued_at="2026-02-01T00:00:00Z",
+            )
+        )
+        self.store.upsert_bill(
+            BillStatement(
+                statement_id="STMT-002",
+                account_number="A-NEW0002",
+                period_start="2026-02-01",
+                period_end="2026-02-28",
+                amount_pence=6000,
+                issued_at="2026-03-01T00:00:00Z",
+            )
+        )
+        self.assertEqual(self.store.get_latest_account_number(), "A-NEW0002")
+
+        # account_snapshot takes precedence, latest by updated_at
+        self.store.upsert_account(
+            AccountSnapshot(
+                account_number="A-SNAP001",
+                balance_pence=1000,
+                status="active",
+                holder_name="Older",
+                updated_at="2026-03-05T00:00:00Z",
+            )
+        )
+        self.store.upsert_account(
+            AccountSnapshot(
+                account_number="A-SNAP002",
+                balance_pence=2000,
+                status="active",
+                holder_name="Newer",
+                updated_at="2026-03-10T00:00:00Z",
+            )
+        )
+        self.assertEqual(self.store.get_latest_account_number(), "A-SNAP002")
+
 
 if __name__ == "__main__":
     unittest.main()

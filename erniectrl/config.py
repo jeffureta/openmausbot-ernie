@@ -51,16 +51,45 @@ class ErnieConfig:
         )
 
 
+def resolve_default_data_dir(
+    data_dir: Optional[Path | str] = None,
+    env: Optional[Mapping[str, str]] = None,
+    *,
+    cwd: Optional[Path] = None,
+    package_root: Optional[Path] = None,
+) -> Path:
+    """Resolve the default data directory using 5-level precedence."""
+    environ = os.environ if env is None else env
+    env_dir = environ.get("ERNIE_DATA_DIR")
+    if env_dir:
+        return Path(env_dir)
+    if data_dir is not None:
+        return Path(data_dir)
+
+    cwd_base = cwd if cwd is not None else Path.cwd()
+    cwd_data = cwd_base / "data"
+    if (cwd_data / "config.json").exists() or (cwd_data / "ernie.db").exists():
+        return cwd_data
+
+    pkg_base = package_root if package_root is not None else Path(__file__).resolve().parent.parent
+    repo_data = pkg_base / "data"
+    if (
+        (repo_data / "config.json").exists()
+        or (repo_data / "ernie.db").exists()
+        or (repo_data / "chrome-profile").exists()
+    ):
+        return repo_data
+
+    return cwd_data if cwd is not None else Path("./data")
+
+
 def load_config(
     data_dir: Optional[Path | str] = None,
     env: Optional[Mapping[str, str]] = None,
 ) -> ErnieConfig:
     """Load config from <data_dir>/config.json and override with ERNIE_* env vars."""
     environ = os.environ if env is None else env
-    resolved_dir = Path(
-        environ.get("ERNIE_DATA_DIR")
-        or (str(data_dir) if data_dir is not None else "./data")
-    )
+    resolved_dir = resolve_default_data_dir(data_dir=data_dir, env=environ)
     cfg_path = resolved_dir / "config.json"
 
     file_data: dict[str, object] = {}

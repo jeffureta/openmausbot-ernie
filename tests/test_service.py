@@ -263,6 +263,121 @@ class TestErnieService(unittest.TestCase):
             self.assertEqual(res, {"eta_seconds": 2.0})
             mock_est.assert_called_once()
 
+    def test_recover_browser_session_success_and_errors(self) -> None:
+        profile_dir = self.data_dir / "chrome_profile"
+        cfg = ErnieConfig(transport="auto", data_dir=self.data_dir, profile_dir=profile_dir)
+        svc = ErnieService(config=cfg, db_path=":memory:")
+        try:
+            # Missing profile dir -> AuthError
+            with self.assertRaises(AuthError):
+                svc.recover_browser_session()
+
+            # Locked profile -> AuthError
+            profile_dir.mkdir(parents=True, exist_ok=True)
+            lock_file = profile_dir / "SingletonLock"
+            lock_file.write_text("locked", encoding="utf-8")
+            with self.assertRaises(AuthError):
+                svc.recover_browser_session()
+            lock_file.unlink()
+
+            # Unauthenticated session -> AuthError
+            mock_driver = MagicMock()
+            mock_driver.extract_session.return_value = {"authenticated": False}
+            with patch.object(svc, "_build_browser_driver", return_value=mock_driver):
+                with self.assertRaises(AuthError):
+                    svc.recover_browser_session()
+
+            # Authenticated session -> succeeds
+            mock_driver.extract_session.return_value = {
+                "authenticated": True,
+                "refresh_token": "rt_rec",
+                "account_number": "A-REC0001",
+            }
+            with patch.object(svc, "_build_browser_driver", return_value=mock_driver):
+                res = svc.recover_browser_session(channel="chrome")
+            self.assertTrue(res["recovered"])
+            self.assertEqual(res["auth_method"], "browser_session")
+            self.assertEqual(res["account_number"], "A-REC0001")
+            self.assertTrue(res["has_refresh_token"])
+        finally:
+            svc.close()
+
+    def test_lazy_auto_recovery_on_require_account_number(self) -> None:
+        profile_dir = self.data_dir / "chrome_profile"
+        profile_dir.mkdir(parents=True, exist_ok=True)
+        cfg = ErnieConfig(transport="auto", data_dir=self.data_dir, profile_dir=profile_dir)
+        svc = ErnieService(config=cfg, db_path=":memory:")
+        try:
+            mock_driver = MagicMock()
+            mock_driver.extract_session.return_value = {
+                "authenticated": True,
+                "refresh_token": "rt_auto",
+                "account_number": "A-AUTO001",
+            }
+            with patch.object(svc, "_build_browser_driver", return_value=mock_driver):
+                acct = svc._require_account_number()
+                self.assertEqual(acct, "A-AUTO001")
+                # Second call should not re-attempt
+                self.assertEqual(svc._require_account_number(), "A-AUTO001")
+                mock_driver.extract_session.assert_called_once()
+        finally:
+            svc.close()
+
+    def test_offline_cached_reads_and_empty_db_error(self) -> None:
+        db_file = self.data_dir / "offline.db"
+        # Populate DB using mock service
+        mock_svc = ErnieService(
+            config=ErnieConfig(account_number="A-DEMO0001", transport="mock", data_dir=self.data_dir),
+            db_path=db_file,
+        )
+        try:
+            mock_svc.sync(scope="all", days=7)
+        finally:
+            mock_svc.close()
+
+        # Unauthenticated non-mock service reading from populated DB
+        offline_svc = ErnieService(
+            config=ErnieConfig(transport="auto", data_dir=self.data_dir),
+            db_path=db_file,
+        )
+        try:
+            for fn in (
+                offline_svc.get_account,
+                offline_svc.explain_summary,
+                offline_svc.explain_balance,
+                offline_svc.explain_bill,
+                offline_svc.explain_usage,
+                offline_svc.explain_tariff,
+                offline_svc.briefing_weekly,
+                offline_svc.briefing_watch,
+            ):
+                res = fn()
+                self.assertTrue(res.get("cached_offline"), f"{fn.__name__} missing cached_offline=True")
+
+            self.assertGreater(len(offline_svc.list_bills()), 0)
+            self.assertGreater(len(offline_svc.list_usage()), 0)
+            self.assertGreater(len(offline_svc.current_tariffs()), 0)
+            self.assertGreater(len(offline_svc.list_perks()), 0)
+        finally:
+            offline_svc.close()
+
+        # Empty DB with no credentials raises AuthError
+        empty_svc = ErnieService(
+            config=ErnieConfig(transport="auto", data_dir=self.data_dir),
+            db_path=":memory:",
+        )
+        try:
+            for fn in (
+                empty_svc.explain_bill,
+                empty_svc.explain_tariff,
+                empty_svc.list_bills,
+                empty_svc.list_perks,
+            ):
+                with self.assertRaises(AuthError):
+                    fn()
+        finally:
+            empty_svc.close()
+
 
 if __name__ == "__main__":
     unittest.main()

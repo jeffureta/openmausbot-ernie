@@ -34,8 +34,16 @@ python3 -m erniectrl.cli auth login --email user@example.com
 Or, if you have an API key (`sk_live_...`) and account number (`A-XXXXXXXX`):
 
 ```bash
-python3 -m erniectrl.cli auth configure --account A-XXXXXXXX --api-key sk_live_DEMO_KEY --transport auto
+python3 -m erniectrl.cli auth configure --account A-DEMO0001 --api-key sk_live_DEMO_KEY --transport auto
 ```
+
+To recover an existing Chrome profile session without re-logging in:
+
+```bash
+python3 -m erniectrl.cli auth recover
+```
+
+Read-only commands (`account`, `bills`, `usage`, `tariffs`, `perks`, `explain`, `briefing`) automatically fall back to cached SQLite data (`cached_offline: true`) when no credentials are configured.
 
 ## Playwright Fallback (Web-Only Actions)
 
