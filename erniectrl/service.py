@@ -5,10 +5,12 @@ from dataclasses import asdict, is_dataclass
 from datetime import datetime
 from enum import Enum
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from erniectrl.briefing import BriefingEngine
 from erniectrl.config import ErnieConfig, load_config, save_config
+from erniectrl.diagnostics import run_doctor
+from erniectrl.eta import TimingStore, estimate_operation
 from erniectrl.explainer import PlainAmericanExplainer
 from erniectrl.guardrails import GuardrailsEngine
 from erniectrl.models import (
@@ -63,7 +65,17 @@ class ErnieService:
         self.guardrails = GuardrailsEngine(self.store)
         self.explainer = PlainAmericanExplainer()
         self.briefing = BriefingEngine(self.store, self.explainer)
-        self.transport = transport or self._build_transport(self.config)
+        self._transport: Optional[OctopusTransport] = transport
+
+    @property
+    def transport(self) -> OctopusTransport:
+        if self._transport is None:
+            self._transport = self._build_transport(self.config)
+        return self._transport
+
+    @transport.setter
+    def transport(self, value: Optional[OctopusTransport]) -> None:
+        self._transport = value
 
     def _persist_refresh_token(self, new_refresh_token: str) -> None:
         self.config.refresh_token = new_refresh_token
@@ -75,6 +87,7 @@ class ErnieService:
             profile_dir=cfg.resolved_profile_dir,
             chrome_path=cfg.chrome_path,
             browser_channel=cfg.browser_channel,
+            operation_timeout_ms=cfg.browser_timeout_ms,
         )
 
     def _build_transport(self, config: ErnieConfig) -> OctopusTransport:
@@ -82,9 +95,9 @@ class ErnieService:
         account = config.account_number or "A-DEMO0001"
         if mode == "mock":
             return MockOctopusTransport(account_number=account)
+        if not config.has_credentials:
+            raise AuthError("Octopus credentials (API key, refresh token, or email/password) are not configured.")
         if mode == "api":
-            if not config.has_credentials:
-                raise AuthError("Octopus credentials (API key, refresh token, or email/password) are not configured.")
             return OctopusApiClient(
                 api_key=config.api_key,
                 account_number=account,
@@ -94,8 +107,6 @@ class ErnieService:
                 on_token_refresh=self._persist_refresh_token,
             )
         # auto / hybrid
-        if not config.has_credentials:
-            return MockOctopusTransport(account_number=account)
         api_client = OctopusApiClient(
             api_key=config.api_key,
             account_number=account,
@@ -111,8 +122,14 @@ class ErnieService:
         self.store.close()
 
     def _require_account_number(self) -> str:
-        account_number = self.config.account_number or "A-DEMO0001"
-        return account_number
+        mode = (self.config.transport or "auto").lower()
+        if mode != "mock":
+            if not self.config.has_credentials:
+                raise AuthError("Octopus credentials (API key, refresh token, or email/password) are not configured.")
+            if not self.config.account_number:
+                raise AuthError("Octopus account number is not configured. Run `erniectrl auth` or `erniectrl doctor`.")
+            return self.config.account_number
+        return self.config.account_number or "A-DEMO0001"
 
     def configure_auth(
         self,
@@ -234,12 +251,46 @@ class ErnieService:
         )
         return driver.inspect(out_dir=Path(out_dir))
 
-    def sync(self, scope: str = "all", days: int = 30) -> dict[str, Any]:
+    def doctor(self, last_error_only: bool = False) -> dict[str, Any]:
+        return run_doctor(
+            self.config,
+            db_path=self.config.data_dir / "ernie.db",
+            last_error_only=last_error_only,
+        )
+
+    def estimate(self, operation: str, scope: str = "all") -> dict[str, Any]:
+        has_cached_data = False
+        if self.config.account_number:
+            has_cached_data = self.store.get_account(self.config.account_number) is not None
+        store = TimingStore(self.config.data_dir)
+        return estimate_operation(
+            operation,
+            config=self.config,
+            scope=scope,
+            has_cached_data=has_cached_data,
+            store=store,
+        )
+
+    def sync(
+        self,
+        scope: str = "all",
+        days: int = 30,
+        progress_callback: Optional[Callable[[str, int, int, str], None]] = None,
+    ) -> dict[str, Any]:
         account_number = self._require_account_number()
         scopes = {"account", "usage", "bills", "tariffs", "perks"} if scope == "all" else {scope}
+        ordered_stages = [s for s in ("account", "usage", "tariffs", "bills", "perks") if s in scopes]
+        total_stages = len(ordered_stages)
+        stage_index = {s: idx for idx, s in enumerate(ordered_stages, start=1)}
         counts: dict[str, Any] = {"account_number": account_number, "scope": scope}
 
+        def _emit(stage: str) -> None:
+            if progress_callback is not None and stage in stage_index:
+                progress_callback(stage, stage_index[stage], total_stages, f"Syncing {stage}...")
+
         if "account" in scopes or "usage" in scopes:
+            if "account" in scopes:
+                _emit("account")
             acct = self.transport.get_account(account_number)
             self.store.upsert_account(acct)
             meters = self.transport.list_meter_points(account_number)
@@ -248,6 +299,7 @@ class ErnieService:
             counts["meters"] = len(meters)
 
         if "usage" in scopes:
+            _emit("usage")
             meters = self.store.list_meter_points(account_number)
             limit = max(1, days) * 48
             total_intervals = 0
@@ -257,18 +309,21 @@ class ErnieService:
             counts["consumption_intervals"] = total_intervals
 
         if "tariffs" in scopes:
+            _emit("tariffs")
             tariffs = self.transport.get_tariffs(account_number)
             for tariff in tariffs:
                 self.store.upsert_tariff(tariff)
             counts["tariffs"] = len(tariffs)
 
         if "bills" in scopes:
+            _emit("bills")
             bills = self.transport.get_bills(account_number)
             for bill in bills:
                 self.store.upsert_bill(bill)
             counts["bills"] = len(bills)
 
         if "perks" in scopes:
+            _emit("perks")
             perks = self.transport.get_perks(account_number)
             for perk in perks:
                 self.store.upsert_perk(perk)

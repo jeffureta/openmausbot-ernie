@@ -313,6 +313,87 @@ class TestPlaywrightFallbackDriver(unittest.TestCase):
             self.assertEqual(res["title"], "Octopus Dashboard")
             self.assertTrue(out_dir.exists())
 
+    def test_operation_timeout_configured_on_page_and_goto(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            driver = PlaywrightFallbackDriver(
+                profile_dir=Path(tmp) / "profile",
+                operation_timeout_ms=5_000,
+            )
+            page = MagicMock()
+            page.url = "https://octopus.energy/dashboard/"
+            page.inner_text.return_value = "Welcome back"
+            page.evaluate.side_effect = [
+                {"localStorage": {}, "sessionStorage": {}},
+                {"data": {"viewer": {"accounts": [{"number": "A-DEMO0002"}]}}},
+                {"localStorage": {}, "sessionStorage": {}},
+                {"status": 200, "body": {"data": {"ok": True}}},
+            ]
+            ctx = MagicMock()
+            ctx.pages = [page]
+            ctx.cookies.return_value = []
+            pw = MagicMock()
+            pw.chromium.launch_persistent_context.return_value = ctx
+
+            with patch.object(driver, "_import_sync_playwright", return_value=lambda: _FakeSyncPlaywrightCM(pw)):
+                driver.extract_session()
+                driver.graphql("query { ok }")
+                driver.inspect()
+                from erniectrl.models import MutationType
+                driver.execute_mutation(MutationType.WHEEL_SPIN, {"spin": True})
+
+            self.assertEqual(page.set_default_timeout.call_count, 4)
+            page.set_default_timeout.assert_called_with(5_000)
+            for call in page.goto.call_args_list:
+                self.assertEqual(call.kwargs.get("timeout"), 5_000)
+
+            # Verify graphql passes timeoutMs to page.evaluate
+            gql_eval_call = page.evaluate.call_args_list[3]
+            self.assertEqual(gql_eval_call.args[1][4], 5_000)
+
+    def test_graphql_aborted_fetch_raises_clean_transport_error(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            driver = PlaywrightFallbackDriver(
+                profile_dir=Path(tmp) / "profile",
+                operation_timeout_ms=3_000,
+            )
+            page = MagicMock()
+            page.url = "https://octopus.energy/dashboard/"
+            page.evaluate.side_effect = [
+                {"localStorage": {}, "sessionStorage": {}},
+                {"status": 0, "aborted": True, "body": {}},
+            ]
+            ctx = MagicMock()
+            ctx.pages = [page]
+            ctx.cookies.return_value = []
+            pw = MagicMock()
+            pw.chromium.launch_persistent_context.return_value = ctx
+
+            with patch.object(driver, "_import_sync_playwright", return_value=lambda: _FakeSyncPlaywrightCM(pw)):
+                with self.assertRaises(TransportError) as cm:
+                    driver.graphql("query { viewer { id } }")
+            self.assertIn("timed out after 3.0s", str(cm.exception))
+
+    def test_playwright_timeout_error_reraised_as_transport_error(self):
+        class PlaywrightTimeoutError(Exception):
+            pass
+
+        with tempfile.TemporaryDirectory() as tmp:
+            driver = PlaywrightFallbackDriver(
+                profile_dir=Path(tmp) / "profile",
+                operation_timeout_ms=4_500,
+            )
+            page = MagicMock()
+            page.goto.side_effect = PlaywrightTimeoutError("Navigation timeout")
+            ctx = MagicMock()
+            ctx.pages = [page]
+            pw = MagicMock()
+            pw.chromium.launch_persistent_context.return_value = ctx
+
+            with patch.object(driver, "_import_sync_playwright", return_value=lambda: _FakeSyncPlaywrightCM(pw)):
+                with self.assertRaises(TransportError) as cm:
+                    driver.inspect()
+            self.assertIn("Browser operation timed out after 4.5s", str(cm.exception))
+
 
 if __name__ == "__main__":
     unittest.main()

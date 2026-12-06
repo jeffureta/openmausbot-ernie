@@ -5,7 +5,7 @@ import json
 import os
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -102,8 +102,8 @@ class TestCli(unittest.TestCase):
         self.assertNotEqual(code, 0)
         self.assertFalse(res["ok"])
         self.assertEqual(res["error_code"], "AuthError")
-        self.assertIn("erniectrl auth login --email <email>", res["hint"])
-        self.assertIn("'erniectrl auth login'", res["hint"])
+        self.assertIn("erniectrl doctor", res["hint"])
+        self.assertIn("erniectrl auth", res["hint"])
 
     def test_auth_login_without_email_dispatches_to_browser_login(self) -> None:
         with patch("erniectrl.service.ErnieService.browser_login") as mock_browser:
@@ -142,6 +142,69 @@ class TestCli(unittest.TestCase):
             account_number="A-DEMO0002",
             transport="api",
         )
+
+    def test_fail_fast_auto_without_credentials(self) -> None:
+        code, res = self._run_cli(["sync", "--scope", "account"])
+        self.assertEqual(code, 1)
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["error_code"], "AuthError")
+        self.assertIn("copy_paste_report", res)
+        self.assertIn("error_id", res)
+
+    def test_doctor_and_last_error(self) -> None:
+        code, res = self._run_cli(["doctor"])
+        self.assertEqual(code, 0)
+        self.assertTrue(res["ok"])
+        self.assertIn("healthy", res["data"])
+
+        # Trigger an error, then check doctor --last-error
+        self._run_cli(["sync", "--scope", "account"])
+        code, res = self._run_cli(["doctor", "--last-error"])
+        self.assertEqual(code, 0)
+        self.assertTrue(res["ok"])
+        self.assertIsNotNone(res["data"].get("last_error"))
+
+    def test_estimate_command(self) -> None:
+        code, res = self._run_cli(["estimate", "sync", "--scope", "all"])
+        self.assertEqual(code, 0)
+        self.assertTrue(res["ok"])
+        self.assertIn("estimated_seconds", res["data"])
+        self.assertIn("should_announce", res["data"])
+
+    def test_progress_flag_emits_ndjson_to_stderr(self) -> None:
+        self._run_cli([
+            "auth", "configure",
+            "--account", "A-DEMO0001",
+            "--api-key", "sk_live_DEMO_KEY",
+            "--transport", "mock",
+        ])
+        out_buf = io.StringIO()
+        err_buf = io.StringIO()
+        with redirect_stdout(out_buf), redirect_stderr(err_buf):
+            code = main(["--data-dir", self.data_dir, "--json", "--progress", "sync", "--scope", "all"])
+        self.assertEqual(code, 0)
+        err_lines = [line for line in err_buf.getvalue().strip().splitlines() if line.strip()]
+        self.assertGreaterEqual(len(err_lines), 5)
+        first = json.loads(err_lines[0])
+        self.assertEqual(first["event"], "progress")
+        self.assertEqual(first["stage"], "account")
+
+    def test_unexpected_exception_and_redaction(self) -> None:
+        secret = "sk_live_" + "SECRET123"
+        with patch("erniectrl.cli._dispatch", side_effect=RuntimeError(f"boom {secret}")):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                code = main([
+                    "--data-dir", self.data_dir, "--json",
+                    "auth", "configure", "--account", "A-DEMO0001", "--api-key", secret,
+                ])
+        self.assertEqual(code, 1)
+        res = json.loads(buf.getvalue())
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["error_code"], "UnexpectedError")
+        self.assertEqual(res["category"], "internal")
+        self.assertNotIn(secret, res["copy_paste_report"])
+        self.assertIn("[REDACTED]", res["copy_paste_report"])
 
 
 if __name__ == "__main__":

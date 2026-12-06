@@ -5,10 +5,13 @@ import getpass
 import json
 import os
 import sys
+import time
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
 from erniectrl.config import load_config
+from erniectrl.diagnostics import DiagnosticStore, build_diagnostic_report
+from erniectrl.eta import ProgressReporter, TimingStore
 from erniectrl.models import AuthError, ErnieError
 from erniectrl.service import ErnieService, serialize
 
@@ -48,6 +51,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="erniectrl", description="Ernie — Octopus Energy UK assistant CLI")
     parser.add_argument("--data-dir", default=None, help="Override data directory")
     parser.add_argument("--json", action="store_true", dest="as_json", help="Output structured JSON")
+    parser.add_argument("--progress", action="store_true", help="Emit NDJSON progress events to stderr")
 
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -185,6 +189,19 @@ def _build_parser() -> argparse.ArgumentParser:
     ins_p = sub.add_parser("inspect", help="Inspect portal via Playwright")
     ins_p.add_argument("--out", default="./inspect_output")
 
+    # doctor
+    doc_p = sub.add_parser("doctor", help="Run local diagnostics")
+    doc_p.add_argument("--last-error", action="store_true", help="Show only the last recorded error")
+
+    # estimate
+    est_p = sub.add_parser("estimate", help="Estimate operation duration")
+    est_p.add_argument("operation")
+    est_p.add_argument(
+        "--scope",
+        choices=["all", "account", "bills", "usage", "tariffs", "perks"],
+        default="all",
+    )
+
     return parser
 
 
@@ -225,7 +242,12 @@ def _dispatch(args: argparse.Namespace, service: ErnieService) -> Any:
         if args.auth_cmd == "logout":
             return service.auth_logout()
     if cmd == "sync":
-        return service.sync(scope=args.scope, days=args.days)
+        reporter = ProgressReporter(enabled=getattr(args, "progress", False))
+        return service.sync(
+            scope=args.scope,
+            days=args.days,
+            progress_callback=reporter.emit if reporter.enabled else None,
+        )
     if cmd == "explain":
         if args.explain_cmd == "summary":
             return service.explain_summary()
@@ -282,26 +304,63 @@ def _dispatch(args: argparse.Namespace, service: ErnieService) -> Any:
         return service.list_audit(args.limit)
     if cmd == "inspect":
         return service.inspect_portal(args.out)
+    if cmd == "doctor":
+        return service.doctor(last_error_only=args.last_error)
+    if cmd == "estimate":
+        return service.estimate(operation=args.operation, scope=args.scope)
     raise ValueError(f"Unsupported command: {cmd}")
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
+    raw_argv = list(argv) if argv is not None else sys.argv[1:]
     parser = _build_parser()
     args = parser.parse_args(argv)
     config = load_config(data_dir=Path(args.data_dir) if args.data_dir else None)
-    service = ErnieService(config=config)
+    start = time.monotonic()
+    service: Optional[ErnieService] = None
     try:
+        service = ErnieService(config=config)
         result = _dispatch(args, service)
+        elapsed_ms = int((time.monotonic() - start) * 1000)
+        if args.command not in {"doctor", "estimate", "auth"}:
+            try:
+                TimingStore(config.data_dir).record(args.command, elapsed_ms)
+            except Exception:
+                pass
         _emit(result, as_json=args.as_json)
         return 0
-    except ErnieError as exc:
+    except Exception as exc:
+        elapsed_ms = int((time.monotonic() - start) * 1000)
+        report = build_diagnostic_report(
+            exc,
+            config=config,
+            argv=raw_argv,
+            elapsed_ms=elapsed_ms,
+        )
+        try:
+            DiagnosticStore(config.data_dir).append(report)
+        except Exception:
+            pass
         if args.as_json:
-            print(json.dumps(_error_payload(exc), indent=2))
+            payload = {
+                "ok": False,
+                "error_id": report.error_id,
+                "error_code": report.error_code,
+                "category": report.category,
+                "message": report.message,
+                "root_cause": report.root_cause,
+                "hint": report.hint,
+                "elapsed_ms": report.elapsed_ms,
+                "context": report.context,
+                "copy_paste_report": report.copy_paste_report,
+            }
+            print(json.dumps(payload, indent=2))
         else:
-            print(f"Error ({exc.__class__.__name__}): {exc}", file=sys.stderr)
+            print(report.copy_paste_report, file=sys.stderr)
         return 1
     finally:
-        service.close()
+        if service is not None:
+            service.close()
 
 
 if __name__ == "__main__":

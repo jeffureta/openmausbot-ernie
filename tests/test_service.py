@@ -129,7 +129,8 @@ class TestErnieService(unittest.TestCase):
             self.service._build_transport(cfg_empty)
 
         cfg_auto_empty = ErnieConfig(transport="auto", data_dir=self.data_dir)
-        self.assertIsInstance(self.service._build_transport(cfg_auto_empty), MockOctopusTransport)
+        with self.assertRaises(AuthError):
+            self.service._build_transport(cfg_auto_empty)
 
     def test_persist_refresh_token_and_auth_status_and_logout(self) -> None:
         self.service.config.api_key = ""
@@ -164,6 +165,7 @@ class TestErnieService(unittest.TestCase):
                 profile_dir=cfg.resolved_profile_dir,
                 chrome_path="/usr/bin/google-chrome",
                 browser_channel="chrome",
+                operation_timeout_ms=cfg.browser_timeout_ms,
             )
             self.assertEqual(driver, mock_driver_cls.return_value)
 
@@ -205,6 +207,61 @@ class TestErnieService(unittest.TestCase):
         mock_driver_cls.return_value.clear_session.assert_called_once()
         self.assertFalse(self.service.config.browser_session)
         self.assertEqual(res, {"logged_out": True, "browser_session_cleared": True})
+
+    def test_lazy_transport_init_succeeds_without_credentials(self) -> None:
+        cfg = ErnieConfig(transport="auto", data_dir=self.data_dir)
+        svc = ErnieService(config=cfg, db_path=":memory:")
+        try:
+            with self.assertRaises(AuthError):
+                _ = svc.transport
+        finally:
+            svc.close()
+
+    def test_require_account_number_fail_fast_vs_mock(self) -> None:
+        cfg_auto_no_acct = ErnieConfig(
+            api_key="sk_live_TEST",
+            account_number="",
+            transport="auto",
+            data_dir=self.data_dir,
+        )
+        svc = ErnieService(config=cfg_auto_no_acct, db_path=":memory:")
+        try:
+            with self.assertRaises(AuthError):
+                svc._require_account_number()
+        finally:
+            svc.close()
+
+        cfg_mock_no_acct = ErnieConfig(
+            account_number="",
+            transport="mock",
+            data_dir=self.data_dir,
+        )
+        svc_mock = ErnieService(config=cfg_mock_no_acct, db_path=":memory:")
+        try:
+            self.assertEqual(svc_mock._require_account_number(), "A-DEMO0001")
+        finally:
+            svc_mock.close()
+
+    def test_sync_emits_progress_callback(self) -> None:
+        events: list[tuple[str, int, int, str]] = []
+        self.service.sync(
+            scope="all",
+            days=7,
+            progress_callback=lambda stage, idx, total, msg: events.append((stage, idx, total, msg)),
+        )
+        self.assertGreaterEqual(len(events), 5)
+        self.assertEqual([e[0] for e in events], ["account", "usage", "tariffs", "bills", "perks"])
+
+    def test_doctor_and_estimate_delegate(self) -> None:
+        with patch("erniectrl.service.run_doctor", return_value={"ok": True}) as mock_doc:
+            res = self.service.doctor(last_error_only=True)
+            self.assertEqual(res, {"ok": True})
+            mock_doc.assert_called_once()
+
+        with patch("erniectrl.service.estimate_operation", return_value={"eta_seconds": 2.0}) as mock_est:
+            res = self.service.estimate(operation="sync", scope="bills")
+            self.assertEqual(res, {"eta_seconds": 2.0})
+            mock_est.assert_called_once()
 
 
 if __name__ == "__main__":

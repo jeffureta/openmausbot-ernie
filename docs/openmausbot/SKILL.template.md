@@ -21,3 +21,8 @@ Use `python3 -m erniectrl.cli --json ...` for all operations:
    - Review & Execute (only after user confirmation): `drafts approve <id>` -> `drafts execute <id>`
 4. **Harmless Perks**:
    - `perks list`, `perks opt-in <session_id>`, `perks wheel-spin`
+
+## Operational Rules
+- **Fail-Fast & Copy-Paste Diagnostics**: On `ok: false` or non-zero exit, stop immediately, never scrape Gmail/SQLite, and reply with summary + `hint` + exact `copy_paste_report`.
+- **Programmable `> 10s` ETA**: Run `erniectrl estimate <op> --json`; only announce `"It'll take me about [time]"` if `should_announce` is `true`.
+- **Live Staged Progress Updates**: For multi-stage ops `> 10s`, run stage-by-stage and send brief plain-English updates between stages.
