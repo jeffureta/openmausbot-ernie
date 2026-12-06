@@ -120,7 +120,8 @@ class TestErnieService(unittest.TestCase):
             transport="auto",
             data_dir=self.data_dir,
         )
-        transport_auto = self.service._build_transport(cfg_auto)
+        with patch("erniectrl.service.PlaywrightFallbackDriver"):
+            transport_auto = self.service._build_transport(cfg_auto)
         self.assertIsInstance(transport_auto, HybridOctopusTransport)
 
         cfg_empty = ErnieConfig(transport="api", data_dir=self.data_dir)
@@ -142,12 +143,68 @@ class TestErnieService(unittest.TestCase):
         self.assertTrue(status["has_refresh_token"])
         self.assertEqual(status["auth_method"], "kraken_email")
 
-        self.service.auth_logout()
+        with patch("erniectrl.service.PlaywrightFallbackDriver") as mock_driver_cls:
+            self.service.auth_logout()
+            mock_driver_cls.return_value.clear_session.assert_called_once()
         status_after = self.service.auth_status()
         self.assertIsNone(status_after["email"])
         self.assertIsNone(status_after["account_number"])
         self.assertFalse(status_after["has_refresh_token"])
         self.assertEqual(status_after["auth_method"], "none")
+
+    def test_build_browser_driver_uses_resolved_profile_and_channel(self) -> None:
+        cfg = ErnieConfig(
+            data_dir=self.data_dir,
+            chrome_path="/usr/bin/google-chrome",
+            browser_channel="chrome",
+        )
+        with patch("erniectrl.service.PlaywrightFallbackDriver") as mock_driver_cls:
+            driver = self.service._build_browser_driver(cfg)
+            mock_driver_cls.assert_called_once_with(
+                profile_dir=cfg.resolved_profile_dir,
+                chrome_path="/usr/bin/google-chrome",
+                browser_channel="chrome",
+            )
+            self.assertEqual(driver, mock_driver_cls.return_value)
+
+    def test_browser_login_persists_session_and_rebuilds_transport(self) -> None:
+        with patch("erniectrl.service.PlaywrightFallbackDriver") as mock_driver_cls:
+            mock_driver_cls.return_value.browser_login.return_value = {
+                "refresh_token": "rt_browser",
+                "api_key": "sk_live_TEST123",
+                "account_number": "A-DEMO9999",
+            }
+            res = self.service.browser_login(timeout_seconds=120, channel="chrome", transport="auto")
+
+        mock_driver_cls.return_value.browser_login.assert_called_once_with(
+            timeout_seconds=120, channel="chrome"
+        )
+        self.assertTrue(self.service.config.browser_session)
+        self.assertEqual(self.service.config.password, "")
+        self.assertEqual(self.service.config.refresh_token, "rt_browser")
+        self.assertEqual(self.service.config.api_key, "sk_live_TEST123")
+        self.assertEqual(self.service.config.account_number, "A-DEMO9999")
+        self.assertEqual(res["auth_method"], "browser_session")
+        self.assertEqual(res["login_mode"], "native")
+        self.assertTrue(res["has_refresh_token"])
+        self.assertEqual(res["profile_dir"], str(self.service.config.resolved_profile_dir))
+        self.assertIn("config_path", res)
+
+    def test_auth_status_browser_session_and_logout_clears_session(self) -> None:
+        self.service.config.api_key = ""
+        self.service.config.browser_session = True
+        status = self.service.auth_status()
+        self.assertEqual(status["auth_method"], "browser_session")
+        self.assertTrue(status["has_browser_session"])
+        self.assertEqual(status["profile_dir"], str(self.service.config.resolved_profile_dir))
+        self.assertIn("profile_exists", status)
+
+        with patch("erniectrl.service.PlaywrightFallbackDriver") as mock_driver_cls:
+            res = self.service.auth_logout()
+
+        mock_driver_cls.return_value.clear_session.assert_called_once()
+        self.assertFalse(self.service.config.browser_session)
+        self.assertEqual(res, {"logged_out": True, "browser_session_cleared": True})
 
 
 if __name__ == "__main__":

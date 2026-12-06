@@ -17,15 +17,21 @@ python3 -m erniectrl.cli explain summary --json
 
 ## Live Account Setup
 
-Log in with your Octopus Energy UK email and password (recommended, as `/api-access/` may 404 on newer accounts):
+Log in with your native Google Chrome browser (recommended):
+
+```bash
+python3 -m erniectrl.cli auth login
+```
+
+Ernie opens Google Chrome, lets you complete the Octopus Energy UK login (including 2FA/SSO), discovers your account number and session tokens automatically, and stores the config with `0600` permissions in `./data/config.json`.
+
+Alternatively, log in with your Octopus Energy UK email and password:
 
 ```bash
 python3 -m erniectrl.cli auth login --email user@example.com
 ```
 
-Ernie will prompt for your password (or read from `ERNIE_PASSWORD` / `--password-stdin`), discover your account number automatically, and store only the refresh token with `0600` permissions in `./data/config.json`.
-
-Alternatively, if you have an API key (`sk_live_...`) and account number (`A-XXXXXXXX`):
+Or, if you have an API key (`sk_live_...`) and account number (`A-XXXXXXXX`):
 
 ```bash
 python3 -m erniectrl.cli auth configure --account A-XXXXXXXX --api-key sk_live_DEMO_KEY --transport auto

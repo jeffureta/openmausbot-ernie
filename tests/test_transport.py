@@ -397,6 +397,68 @@ class TestHybridOctopusTransport(unittest.TestCase):
         self.assertEqual(res_browser["via"], "browser")
         browser.execute_mutation.assert_called_once()
 
+    def test_api_client_has_api_credentials_and_graphql_executor(self) -> None:
+        self.assertFalse(OctopusApiClient().has_api_credentials)
+        self.assertFalse(OctopusApiClient(email="demo@example.com").has_api_credentials)
+        self.assertFalse(OctopusApiClient(password="secret").has_api_credentials)
+        self.assertTrue(OctopusApiClient(api_key="sk_live_TEST123").has_api_credentials)
+        self.assertTrue(OctopusApiClient(refresh_token="refresh-tok").has_api_credentials)
+        self.assertTrue(
+            OctopusApiClient(email="demo@example.com", password="secret").has_api_credentials
+        )
+
+        executor = MagicMock(return_value={"viewer": {"accounts": [{"number": "A-DEMO0001"}]}})
+        client = OctopusApiClient(account_number="A-DEMO0001", graphql_executor=executor)
+        accounts = client.discover_accounts()
+        self.assertEqual(accounts, ["A-DEMO0001"])
+        executor.assert_called_once_with(
+            "query ViewerAccounts { viewer { accounts { number } } }",
+            {},
+        )
+
+    def test_hybrid_falls_back_to_browser_graphql_on_auth_error(self) -> None:
+        api = MagicMock()
+        api.has_api_credentials = True
+        api._account_number = "A-DEMO0001"
+        api.get_account.side_effect = AuthError("expired")
+
+        browser = MagicMock()
+        browser.graphql.return_value = {
+            "account": {"number": "A-DEMO0001", "balance": -1250, "status": "ACTIVE"}
+        }
+
+        hybrid = HybridOctopusTransport(api_client=api, browser_driver=browser)
+        snap = hybrid.get_account("A-DEMO0001")
+        self.assertEqual(snap.account_number, "A-DEMO0001")
+        self.assertEqual(snap.balance_pence, -1250)
+        api.get_account.assert_called_once_with("A-DEMO0001")
+        browser.graphql.assert_called_once()
+
+    def test_hybrid_browser_only_mode_skips_api_client(self) -> None:
+        api = MagicMock()
+        api.has_api_credentials = False
+        api._account_number = "A-DEMO0001"
+
+        browser = MagicMock()
+        browser.graphql.return_value = {
+            "account": {"number": "A-DEMO0001", "balance": 500, "status": "ACTIVE"}
+        }
+
+        hybrid = HybridOctopusTransport(api_client=api, browser_driver=browser)
+        snap = hybrid.get_account("A-DEMO0001")
+        self.assertEqual(snap.account_number, "A-DEMO0001")
+        self.assertEqual(snap.balance_pence, 500)
+        api.get_account.assert_not_called()
+        browser.graphql.assert_called_once()
+
+        browser.graphql.return_value = {"submitMeterReading": {"ok": True}}
+        res = hybrid.execute_mutation(
+            MutationType.METER_READING,
+            {"meter_id": "1200012345678", "reading": 123},
+        )
+        self.assertEqual(res, {"status": "submitted", "data": {"submitMeterReading": {"ok": True}}})
+        api.execute_mutation.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

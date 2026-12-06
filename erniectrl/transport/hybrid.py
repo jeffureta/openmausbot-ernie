@@ -6,6 +6,7 @@ from typing import Any, Optional
 
 from erniectrl.models import (
     AccountSnapshot,
+    AuthError,
     AutoPaySchedule,
     BillStatement,
     ConsumptionInterval,
@@ -35,11 +36,25 @@ class HybridOctopusTransport:
         self._api = api_client
         self._browser = browser_driver or PlaywrightFallbackDriver()
 
+    def _browser_api_client(self, account_number: str = "") -> OctopusApiClient:
+        return OctopusApiClient(
+            account_number=account_number or self._api._account_number,
+            graphql_executor=self._browser.graphql,
+        )
+
+    def _call_api_or_browser(self, method_name: str, *args: Any, **kwargs: Any) -> Any:
+        if self._api.has_api_credentials:
+            try:
+                return getattr(self._api, method_name)(*args, **kwargs)
+            except AuthError:
+                return getattr(self._browser_api_client(), method_name)(*args, **kwargs)
+        return getattr(self._browser_api_client(), method_name)(*args, **kwargs)
+
     def get_account(self, account_number: str) -> AccountSnapshot:
-        return self._api.get_account(account_number)
+        return self._call_api_or_browser("get_account", account_number)
 
     def list_meter_points(self, account_number: str) -> list[MeterPoint]:
-        return self._api.list_meter_points(account_number)
+        return self._call_api_or_browser("list_meter_points", account_number)
 
     def get_consumption(
         self,
@@ -47,19 +62,19 @@ class HybridOctopusTransport:
         fuel_type: FuelType,
         limit: int = 48,
     ) -> list[ConsumptionInterval]:
-        return self._api.get_consumption(meter_id, fuel_type, limit=limit)
+        return self._call_api_or_browser("get_consumption", meter_id, fuel_type, limit=limit)
 
     def get_tariffs(self, account_number: str) -> list[TariffAgreement]:
-        return self._api.get_tariffs(account_number)
+        return self._call_api_or_browser("get_tariffs", account_number)
 
     def get_bills(self, account_number: str) -> list[BillStatement]:
-        return self._api.get_bills(account_number)
+        return self._call_api_or_browser("get_bills", account_number)
 
     def get_autopay(self, account_number: str) -> AutoPaySchedule:
-        return self._api.get_autopay(account_number)
+        return self._call_api_or_browser("get_autopay", account_number)
 
     def get_perks(self, account_number: str) -> list[PerkOffer]:
-        return self._api.get_perks(account_number)
+        return self._call_api_or_browser("get_perks", account_number)
 
     def execute_mutation(
         self,
@@ -67,5 +82,5 @@ class HybridOctopusTransport:
         payload: dict[str, Any],
     ) -> dict[str, Any]:
         if mutation_type in self._API_MUTATIONS:
-            return self._api.execute_mutation(mutation_type, payload)
+            return self._call_api_or_browser("execute_mutation", mutation_type, payload)
         return self._browser.execute_mutation(mutation_type, payload)

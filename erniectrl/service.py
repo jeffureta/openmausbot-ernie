@@ -69,6 +69,14 @@ class ErnieService:
         self.config.refresh_token = new_refresh_token
         save_config(self.config)
 
+    def _build_browser_driver(self, config: Optional[ErnieConfig] = None) -> PlaywrightFallbackDriver:
+        cfg = config or self.config
+        return PlaywrightFallbackDriver(
+            profile_dir=cfg.resolved_profile_dir,
+            chrome_path=cfg.chrome_path,
+            browser_channel=cfg.browser_channel,
+        )
+
     def _build_transport(self, config: ErnieConfig) -> OctopusTransport:
         mode = (config.transport or "auto").lower()
         account = config.account_number or "A-DEMO0001"
@@ -96,10 +104,7 @@ class ErnieService:
             refresh_token=config.refresh_token,
             on_token_refresh=self._persist_refresh_token,
         )
-        browser_driver = PlaywrightFallbackDriver(
-            profile_dir=config.data_dir / "browser_state",
-            chrome_path=config.chrome_path,
-        )
+        browser_driver = self._build_browser_driver(config)
         return HybridOctopusTransport(api_client=api_client, browser_driver=browser_driver)
 
     def close(self) -> None:
@@ -160,6 +165,8 @@ class ErnieService:
     def auth_status(self) -> dict[str, Any]:
         if self.config.api_key:
             auth_method = "api_key"
+        elif self.config.browser_session:
+            auth_method = "browser_session"
         elif self.config.refresh_token or self.config.email:
             auth_method = "kraken_email"
         else:
@@ -169,9 +176,12 @@ class ErnieService:
             "email": self.config.email or None,
             "has_api_key": bool(self.config.api_key),
             "has_refresh_token": bool(self.config.refresh_token),
+            "has_browser_session": bool(self.config.browser_session),
             "auth_method": auth_method,
             "transport": self.config.transport,
             "data_dir": str(self.config.data_dir),
+            "profile_dir": str(self.config.resolved_profile_dir),
+            "profile_exists": self.config.resolved_profile_dir.exists(),
         }
 
     def auth_logout(self) -> dict[str, Any]:
@@ -180,15 +190,42 @@ class ErnieService:
         self.config.password = ""
         self.config.refresh_token = ""
         self.config.account_number = ""
+        self.config.browser_session = False
         save_config(self.config)
-        return {"logged_out": True}
+        self._build_browser_driver().clear_session()
+        return {"logged_out": True, "browser_session_cleared": True}
 
-    def browser_login(self) -> dict[str, Any]:
-        driver = PlaywrightFallbackDriver(
-            profile_dir=self.config.data_dir / "browser_state",
-            chrome_path=self.config.chrome_path,
-        )
-        return driver.browser_login()
+    def browser_login(
+        self,
+        *,
+        timeout_seconds: int = 300,
+        channel: Optional[str] = None,
+        account_number: str = "",
+        transport: str = "auto",
+    ) -> dict[str, Any]:
+        driver = self._build_browser_driver()
+        result = driver.browser_login(timeout_seconds=timeout_seconds, channel=channel)
+        if result.get("refresh_token"):
+            self.config.refresh_token = str(result["refresh_token"])
+        if result.get("api_key"):
+            self.config.api_key = str(result["api_key"])
+        resolved_account = account_number.strip() or str(result.get("account_number") or "")
+        if resolved_account:
+            self.config.account_number = resolved_account
+        self.config.browser_session = True
+        self.config.password = ""
+        self.config.transport = transport.strip().lower()
+        path = save_config(self.config)
+        self.transport = self._build_transport(self.config)
+        return {
+            "account_number": self.config.account_number,
+            "transport": self.config.transport,
+            "auth_method": "browser_session",
+            "login_mode": "native",
+            "has_refresh_token": bool(self.config.refresh_token),
+            "profile_dir": str(self.config.resolved_profile_dir),
+            "config_path": str(path),
+        }
 
     def inspect_portal(self, out_dir: str | Path = "./inspect_output") -> dict[str, Any]:
         driver = PlaywrightFallbackDriver(
