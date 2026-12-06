@@ -1,0 +1,553 @@
+"""SQLite persistence layer for erniectrl."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Optional
+
+from erniectrl.models import (
+    AccountSnapshot,
+    ActionDraft,
+    AuditEntry,
+    BillStatement,
+    ConsumptionInterval,
+    DraftStatus,
+    FuelType,
+    GuardrailError,
+    MeterPoint,
+    MutationType,
+    NotFoundError,
+    PerkOffer,
+    TariffAgreement,
+)
+
+
+def _utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+class SQLiteStore:
+    """SQLite store supporting :memory: for tests and WAL mode for file-backed DBs."""
+
+    def __init__(self, db_path: str | Path = ":memory:") -> None:
+        self.db_path = str(db_path)
+        if self.db_path != ":memory:":
+            Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
+        self.conn = sqlite3.connect(self.db_path)
+        self.conn.row_factory = sqlite3.Row
+        self.conn.execute("PRAGMA foreign_keys = ON;")
+        if self.db_path != ":memory:":
+            self.conn.execute("PRAGMA journal_mode = WAL;")
+        self._init_schema()
+
+    def close(self) -> None:
+        self.conn.close()
+
+    def _init_schema(self) -> None:
+        self.conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS account_snapshot (
+                account_number TEXT PRIMARY KEY,
+                balance_pence INTEGER NOT NULL,
+                status TEXT NOT NULL,
+                holder_name TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS meter_points (
+                meter_id TEXT PRIMARY KEY,
+                fuel_type TEXT NOT NULL,
+                serial_number TEXT NOT NULL,
+                is_smart INTEGER NOT NULL,
+                account_number TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS consumption_intervals (
+                meter_id TEXT NOT NULL,
+                fuel_type TEXT NOT NULL,
+                start_at TEXT NOT NULL,
+                end_at TEXT NOT NULL,
+                kwh REAL NOT NULL,
+                PRIMARY KEY (meter_id, start_at)
+            );
+
+            CREATE TABLE IF NOT EXISTS tariffs (
+                tariff_code TEXT PRIMARY KEY,
+                display_name TEXT NOT NULL,
+                fuel_type TEXT NOT NULL,
+                unit_rate_pence REAL NOT NULL,
+                standing_charge_pence REAL NOT NULL,
+                exit_fee_pence INTEGER NOT NULL,
+                valid_from TEXT NOT NULL,
+                valid_to TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS bills (
+                statement_id TEXT PRIMARY KEY,
+                account_number TEXT NOT NULL,
+                period_start TEXT NOT NULL,
+                period_end TEXT NOT NULL,
+                amount_pence INTEGER NOT NULL,
+                issued_at TEXT NOT NULL,
+                pdf_url TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS perks (
+                perk_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                description TEXT NOT NULL,
+                is_claimed INTEGER NOT NULL,
+                expires_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS action_drafts (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                draft_id TEXT UNIQUE NOT NULL,
+                mutation_type TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                idempotency_key TEXT UNIQUE NOT NULL,
+                status TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                result_json TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS audit_log (
+                entry_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                action TEXT NOT NULL,
+                mutation_type TEXT NOT NULL,
+                actor TEXT NOT NULL,
+                status TEXT NOT NULL,
+                details_json TEXT NOT NULL,
+                draft_id TEXT,
+                created_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS alert_state (
+                alert_key TEXT PRIMARY KEY,
+                state_json TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            """
+        )
+        self.conn.commit()
+
+    def upsert_account(self, account: AccountSnapshot) -> None:
+        now = account.updated_at or _utc_now()
+        self.conn.execute(
+            """
+            INSERT INTO account_snapshot (account_number, balance_pence, status, holder_name, updated_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(account_number) DO UPDATE SET
+                balance_pence = excluded.balance_pence,
+                status = excluded.status,
+                holder_name = excluded.holder_name,
+                updated_at = excluded.updated_at
+            """,
+            (account.account_number, account.balance_pence, account.status, account.holder_name, now),
+        )
+        self.conn.commit()
+
+    def get_account(self, account_number: str) -> Optional[AccountSnapshot]:
+        row = self.conn.execute(
+            "SELECT * FROM account_snapshot WHERE account_number = ?",
+            (account_number,),
+        ).fetchone()
+        if row is None:
+            return None
+        return AccountSnapshot(
+            account_number=row["account_number"],
+            balance_pence=row["balance_pence"],
+            status=row["status"],
+            holder_name=row["holder_name"],
+            updated_at=row["updated_at"],
+        )
+
+    def upsert_meter_point(self, meter: MeterPoint) -> None:
+        self.conn.execute(
+            """
+            INSERT INTO meter_points (meter_id, fuel_type, serial_number, is_smart, account_number)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(meter_id) DO UPDATE SET
+                fuel_type = excluded.fuel_type,
+                serial_number = excluded.serial_number,
+                is_smart = excluded.is_smart,
+                account_number = excluded.account_number
+            """,
+            (
+                meter.meter_id,
+                meter.fuel_type.value,
+                meter.serial_number,
+                int(meter.is_smart),
+                meter.account_number,
+            ),
+        )
+        self.conn.commit()
+
+    def list_meter_points(self, account_number: Optional[str] = None) -> list[MeterPoint]:
+        if account_number is None:
+            rows = self.conn.execute("SELECT * FROM meter_points ORDER BY meter_id").fetchall()
+        else:
+            rows = self.conn.execute(
+                "SELECT * FROM meter_points WHERE account_number = ? ORDER BY meter_id",
+                (account_number,),
+            ).fetchall()
+        return [
+            MeterPoint(
+                meter_id=r["meter_id"],
+                fuel_type=FuelType(r["fuel_type"]),
+                serial_number=r["serial_number"],
+                is_smart=bool(r["is_smart"]),
+                account_number=r["account_number"],
+            )
+            for r in rows
+        ]
+
+    def insert_consumption(self, intervals: list[ConsumptionInterval]) -> int:
+        if not intervals:
+            return 0
+        self.conn.executemany(
+            """
+            INSERT OR REPLACE INTO consumption_intervals (meter_id, fuel_type, start_at, end_at, kwh)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            [
+                (i.meter_id, i.fuel_type.value, i.start_at, i.end_at, i.kwh)
+                for i in intervals
+            ],
+        )
+        self.conn.commit()
+        return len(intervals)
+
+    def list_consumption(self, meter_id: str, limit: int = 48) -> list[ConsumptionInterval]:
+        rows = self.conn.execute(
+            """
+            SELECT * FROM consumption_intervals
+            WHERE meter_id = ?
+            ORDER BY start_at DESC
+            LIMIT ?
+            """,
+            (meter_id, limit),
+        ).fetchall()
+        return [
+            ConsumptionInterval(
+                meter_id=r["meter_id"],
+                fuel_type=FuelType(r["fuel_type"]),
+                start_at=r["start_at"],
+                end_at=r["end_at"],
+                kwh=r["kwh"],
+            )
+            for r in rows
+        ]
+
+    def upsert_tariff(self, tariff: TariffAgreement) -> None:
+        self.conn.execute(
+            """
+            INSERT INTO tariffs (
+                tariff_code, display_name, fuel_type, unit_rate_pence,
+                standing_charge_pence, exit_fee_pence, valid_from, valid_to
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(tariff_code) DO UPDATE SET
+                display_name = excluded.display_name,
+                fuel_type = excluded.fuel_type,
+                unit_rate_pence = excluded.unit_rate_pence,
+                standing_charge_pence = excluded.standing_charge_pence,
+                exit_fee_pence = excluded.exit_fee_pence,
+                valid_from = excluded.valid_from,
+                valid_to = excluded.valid_to
+            """,
+            (
+                tariff.tariff_code,
+                tariff.display_name,
+                tariff.fuel_type.value,
+                tariff.unit_rate_pence,
+                tariff.standing_charge_pence,
+                tariff.exit_fee_pence,
+                tariff.valid_from,
+                tariff.valid_to,
+            ),
+        )
+        self.conn.commit()
+
+    def list_tariffs(self, fuel_type: Optional[FuelType] = None) -> list[TariffAgreement]:
+        if fuel_type is None:
+            rows = self.conn.execute("SELECT * FROM tariffs ORDER BY tariff_code").fetchall()
+        else:
+            rows = self.conn.execute(
+                "SELECT * FROM tariffs WHERE fuel_type = ? ORDER BY tariff_code",
+                (fuel_type.value,),
+            ).fetchall()
+        return [
+            TariffAgreement(
+                tariff_code=r["tariff_code"],
+                display_name=r["display_name"],
+                fuel_type=FuelType(r["fuel_type"]),
+                unit_rate_pence=r["unit_rate_pence"],
+                standing_charge_pence=r["standing_charge_pence"],
+                exit_fee_pence=r["exit_fee_pence"],
+                valid_from=r["valid_from"],
+                valid_to=r["valid_to"],
+            )
+            for r in rows
+        ]
+
+    def upsert_bill(self, bill: BillStatement) -> None:
+        self.conn.execute(
+            """
+            INSERT INTO bills (
+                statement_id, account_number, period_start, period_end,
+                amount_pence, issued_at, pdf_url
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(statement_id) DO UPDATE SET
+                account_number = excluded.account_number,
+                period_start = excluded.period_start,
+                period_end = excluded.period_end,
+                amount_pence = excluded.amount_pence,
+                issued_at = excluded.issued_at,
+                pdf_url = excluded.pdf_url
+            """,
+            (
+                bill.statement_id,
+                bill.account_number,
+                bill.period_start,
+                bill.period_end,
+                bill.amount_pence,
+                bill.issued_at,
+                bill.pdf_url,
+            ),
+        )
+        self.conn.commit()
+
+    def list_bills(self, account_number: str) -> list[BillStatement]:
+        rows = self.conn.execute(
+            "SELECT * FROM bills WHERE account_number = ? ORDER BY period_end DESC",
+            (account_number,),
+        ).fetchall()
+        return [
+            BillStatement(
+                statement_id=r["statement_id"],
+                account_number=r["account_number"],
+                period_start=r["period_start"],
+                period_end=r["period_end"],
+                amount_pence=r["amount_pence"],
+                issued_at=r["issued_at"],
+                pdf_url=r["pdf_url"],
+            )
+            for r in rows
+        ]
+
+    def upsert_perk(self, perk: PerkOffer) -> None:
+        self.conn.execute(
+            """
+            INSERT INTO perks (perk_id, title, description, is_claimed, expires_at)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(perk_id) DO UPDATE SET
+                title = excluded.title,
+                description = excluded.description,
+                is_claimed = excluded.is_claimed,
+                expires_at = excluded.expires_at
+            """,
+            (perk.perk_id, perk.title, perk.description, int(perk.is_claimed), perk.expires_at),
+        )
+        self.conn.commit()
+
+    def list_perks(self) -> list[PerkOffer]:
+        rows = self.conn.execute("SELECT * FROM perks ORDER BY perk_id").fetchall()
+        return [
+            PerkOffer(
+                perk_id=r["perk_id"],
+                title=r["title"],
+                description=r["description"],
+                is_claimed=bool(r["is_claimed"]),
+                expires_at=r["expires_at"],
+            )
+            for r in rows
+        ]
+
+    def create_draft(
+        self,
+        mutation_type: MutationType,
+        payload: dict[str, Any],
+        idempotency_key: str,
+        reason: str = "",
+    ) -> ActionDraft:
+        now = _utc_now()
+        row = self.conn.execute(
+            "SELECT COALESCE(MAX(seq), 0) + 1 AS next_seq FROM action_drafts"
+        ).fetchone()
+        next_seq = int(row["next_seq"])
+        draft_id = f"D-{next_seq:03d}"
+        try:
+            self.conn.execute(
+                """
+                INSERT INTO action_drafts (
+                    draft_id, mutation_type, payload_json, idempotency_key,
+                    status, reason, created_at, updated_at, result_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)
+                """,
+                (
+                    draft_id,
+                    mutation_type.value,
+                    json.dumps(payload),
+                    idempotency_key,
+                    DraftStatus.PENDING.value,
+                    reason,
+                    now,
+                    now,
+                ),
+            )
+            self.conn.commit()
+        except sqlite3.IntegrityError as exc:
+            self.conn.rollback()
+            raise GuardrailError(
+                f"Duplicate idempotency_key: {idempotency_key}"
+            ) from exc
+
+        return ActionDraft(
+            draft_id=draft_id,
+            mutation_type=mutation_type,
+            payload=payload,
+            idempotency_key=idempotency_key,
+            status=DraftStatus.PENDING,
+            reason=reason,
+            created_at=now,
+            updated_at=now,
+            result=None,
+        )
+
+    def _row_to_draft(self, row: sqlite3.Row) -> ActionDraft:
+        return ActionDraft(
+            draft_id=row["draft_id"],
+            mutation_type=MutationType(row["mutation_type"]),
+            payload=json.loads(row["payload_json"]),
+            idempotency_key=row["idempotency_key"],
+            status=DraftStatus(row["status"]),
+            reason=row["reason"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+            result=json.loads(row["result_json"]) if row["result_json"] else None,
+        )
+
+    def get_draft(self, draft_id: str) -> ActionDraft:
+        row = self.conn.execute(
+            "SELECT * FROM action_drafts WHERE draft_id = ?",
+            (draft_id,),
+        ).fetchone()
+        if row is None:
+            raise NotFoundError(f"Draft not found: {draft_id}")
+        return self._row_to_draft(row)
+
+    def get_draft_by_idempotency_key(self, idempotency_key: str) -> Optional[ActionDraft]:
+        row = self.conn.execute(
+            "SELECT * FROM action_drafts WHERE idempotency_key = ?",
+            (idempotency_key,),
+        ).fetchone()
+        return self._row_to_draft(row) if row is not None else None
+
+    def list_drafts(self, status: Optional[DraftStatus] = None) -> list[ActionDraft]:
+        if status is None:
+            rows = self.conn.execute("SELECT * FROM action_drafts ORDER BY seq ASC").fetchall()
+        else:
+            rows = self.conn.execute(
+                "SELECT * FROM action_drafts WHERE status = ? ORDER BY seq ASC",
+                (status.value,),
+            ).fetchall()
+        return [self._row_to_draft(r) for r in rows]
+
+    def update_draft_status(
+        self,
+        draft_id: str,
+        status: DraftStatus,
+        reason: Optional[str] = None,
+        result: Optional[dict[str, Any]] = None,
+    ) -> ActionDraft:
+        existing = self.get_draft(draft_id)
+        now = _utc_now()
+        new_reason = reason if reason is not None else existing.reason
+        result_json = json.dumps(result) if result is not None else (
+            json.dumps(existing.result) if existing.result is not None else None
+        )
+        self.conn.execute(
+            """
+            UPDATE action_drafts
+            SET status = ?, reason = ?, updated_at = ?, result_json = ?
+            WHERE draft_id = ?
+            """,
+            (status.value, new_reason, now, result_json, draft_id),
+        )
+        self.conn.commit()
+        return self.get_draft(draft_id)
+
+    def append_audit(
+        self,
+        action: str,
+        mutation_type: str,
+        actor: str,
+        status: str,
+        details: Optional[dict[str, Any]] = None,
+        draft_id: Optional[str] = None,
+    ) -> AuditEntry:
+        now = _utc_now()
+        payload = details or {}
+        cur = self.conn.execute(
+            """
+            INSERT INTO audit_log (action, mutation_type, actor, status, details_json, draft_id, created_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (action, mutation_type, actor, status, json.dumps(payload), draft_id, now),
+        )
+        self.conn.commit()
+        return AuditEntry(
+            entry_id=cur.lastrowid,
+            action=action,
+            mutation_type=mutation_type,
+            actor=actor,
+            status=status,
+            details=payload,
+            draft_id=draft_id,
+            created_at=now,
+        )
+
+    def list_audit_log(self, limit: int = 100) -> list[AuditEntry]:
+        rows = self.conn.execute(
+            "SELECT * FROM audit_log ORDER BY entry_id DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+        return [
+            AuditEntry(
+                entry_id=r["entry_id"],
+                action=r["action"],
+                mutation_type=r["mutation_type"],
+                actor=r["actor"],
+                status=r["status"],
+                details=json.loads(r["details_json"]),
+                draft_id=r["draft_id"],
+                created_at=r["created_at"],
+            )
+            for r in rows
+        ]
+
+    def set_alert_state(self, alert_key: str, state: dict[str, Any]) -> None:
+        now = _utc_now()
+        self.conn.execute(
+            """
+            INSERT INTO alert_state (alert_key, state_json, updated_at)
+            VALUES (?, ?, ?)
+            ON CONFLICT(alert_key) DO UPDATE SET
+                state_json = excluded.state_json,
+                updated_at = excluded.updated_at
+            """,
+            (alert_key, json.dumps(state), now),
+        )
+        self.conn.commit()
+
+    def get_alert_state(self, alert_key: str) -> Optional[dict[str, Any]]:
+        row = self.conn.execute(
+            "SELECT state_json FROM alert_state WHERE alert_key = ?",
+            (alert_key,),
+        ).fetchone()
+        return json.loads(row["state_json"]) if row is not None else None

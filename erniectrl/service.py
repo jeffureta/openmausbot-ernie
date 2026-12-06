@@ -1,0 +1,378 @@
+from __future__ import annotations
+
+import uuid
+from dataclasses import asdict, is_dataclass
+from datetime import datetime
+from enum import Enum
+from pathlib import Path
+from typing import Any, Optional
+
+from erniectrl.briefing import BriefingEngine
+from erniectrl.config import ErnieConfig, load_config, save_config
+from erniectrl.explainer import PlainAmericanExplainer
+from erniectrl.guardrails import GuardrailsEngine
+from erniectrl.models import (
+    ActionDraft,
+    AuthError,
+    AutoPaySchedule,
+    DraftStatus,
+    FuelType,
+    MutationType,
+    NotFoundError,
+    ValidationError,
+)
+from erniectrl.store import SQLiteStore
+from erniectrl.transport import (
+    HybridOctopusTransport,
+    MockOctopusTransport,
+    OctopusApiClient,
+    OctopusTransport,
+    PlaywrightFallbackDriver,
+)
+
+
+def serialize(obj: Any) -> Any:
+    """Convert dataclasses, Enums, Paths, and datetimes into JSON-safe primitives."""
+    if is_dataclass(obj) and not isinstance(obj, type):
+        return {k: serialize(v) for k, v in asdict(obj).items()}
+    if isinstance(obj, Enum):
+        return obj.value
+    if isinstance(obj, Path):
+        return str(obj)
+    if isinstance(obj, datetime):
+        return obj.isoformat()
+    if isinstance(obj, list):
+        return [serialize(item) for item in obj]
+    if isinstance(obj, dict):
+        return {k: serialize(v) for k, v in obj.items()}
+    return obj
+
+
+class ErnieService:
+    """Façade wiring config, SQLite store, guardrails, explainers, briefings, and transport."""
+
+    def __init__(
+        self,
+        config: Optional[ErnieConfig] = None,
+        db_path: Optional[str | Path] = None,
+        transport: Optional[OctopusTransport] = None,
+    ) -> None:
+        self.config = config or load_config()
+        resolved_db = db_path if db_path is not None else self.config.data_dir / "ernie.db"
+        self.store = SQLiteStore(resolved_db)
+        self.guardrails = GuardrailsEngine(self.store)
+        self.explainer = PlainAmericanExplainer()
+        self.briefing = BriefingEngine(self.store, self.explainer)
+        self.transport = transport or self._build_transport(self.config)
+
+    def _build_transport(self, config: ErnieConfig) -> OctopusTransport:
+        mode = (config.transport or "auto").lower()
+        account = config.account_number or "A-DEMO0001"
+        if mode == "mock":
+            return MockOctopusTransport(account_number=account)
+        if mode == "api":
+            if not config.api_key:
+                raise AuthError("Octopus API key is not configured.")
+            return OctopusApiClient(api_key=config.api_key)
+        # auto / hybrid
+        if not config.api_key:
+            return MockOctopusTransport(account_number=account)
+        api_client = OctopusApiClient(api_key=config.api_key)
+        browser_driver = PlaywrightFallbackDriver(
+            storage_dir=config.data_dir / "browser_state",
+            chrome_path=config.chrome_path,
+        )
+        return HybridOctopusTransport(api_client=api_client, browser_driver=browser_driver)
+
+    def close(self) -> None:
+        self.store.close()
+
+    def _require_account_number(self) -> str:
+        account_number = self.config.account_number or "A-DEMO0001"
+        return account_number
+
+    def configure_auth(
+        self,
+        account_number: str,
+        api_key: str,
+        transport: str = "auto",
+    ) -> dict[str, Any]:
+        self.config.account_number = account_number.strip()
+        self.config.api_key = api_key.strip()
+        self.config.transport = transport.strip().lower()
+        path = save_config(self.config)
+        self.transport = self._build_transport(self.config)
+        return {
+            "account_number": self.config.account_number,
+            "transport": self.config.transport,
+            "config_path": str(path),
+        }
+
+    def auth_status(self) -> dict[str, Any]:
+        return {
+            "account_number": self.config.account_number or None,
+            "has_api_key": bool(self.config.api_key),
+            "transport": self.config.transport,
+            "data_dir": str(self.config.data_dir),
+        }
+
+    def auth_logout(self) -> dict[str, Any]:
+        self.config.api_key = ""
+        self.config.account_number = ""
+        save_config(self.config)
+        return {"logged_out": True}
+
+    def browser_login(self) -> dict[str, Any]:
+        driver = PlaywrightFallbackDriver(
+            storage_dir=self.config.data_dir / "browser_state",
+            chrome_path=self.config.chrome_path,
+        )
+        return driver.login()
+
+    def inspect_portal(self, out_dir: str | Path = "./inspect_output") -> dict[str, Any]:
+        driver = PlaywrightFallbackDriver(
+            storage_dir=self.config.data_dir / "browser_state",
+            chrome_path=self.config.chrome_path,
+        )
+        return driver.inspect(out_dir=Path(out_dir))
+
+    def sync(self, scope: str = "all", days: int = 30) -> dict[str, Any]:
+        account_number = self._require_account_number()
+        scopes = {"account", "usage", "bills", "tariffs", "perks"} if scope == "all" else {scope}
+        counts: dict[str, Any] = {"account_number": account_number, "scope": scope}
+
+        if "account" in scopes or "usage" in scopes:
+            acct = self.transport.get_account(account_number)
+            self.store.upsert_account(acct)
+            meters = self.transport.list_meter_points(account_number)
+            for meter in meters:
+                self.store.upsert_meter_point(meter)
+            counts["meters"] = len(meters)
+
+        if "usage" in scopes:
+            meters = self.store.list_meter_points(account_number)
+            limit = max(1, days) * 48
+            total_intervals = 0
+            for meter in meters:
+                intervals = self.transport.get_consumption(meter.meter_id, meter.fuel_type, limit=limit)
+                total_intervals += self.store.insert_consumption(intervals)
+            counts["consumption_intervals"] = total_intervals
+
+        if "tariffs" in scopes:
+            tariffs = self.transport.get_tariffs(account_number)
+            for tariff in tariffs:
+                self.store.upsert_tariff(tariff)
+            counts["tariffs"] = len(tariffs)
+
+        if "bills" in scopes:
+            bills = self.transport.get_bills(account_number)
+            for bill in bills:
+                self.store.upsert_bill(bill)
+            counts["bills"] = len(bills)
+
+        if "perks" in scopes:
+            perks = self.transport.get_perks(account_number)
+            for perk in perks:
+                self.store.upsert_perk(perk)
+            counts["perks"] = len(perks)
+
+        return counts
+
+    def get_account(self) -> dict[str, Any]:
+        account_number = self._require_account_number()
+        acct = self.store.get_account(account_number)
+        if acct is None:
+            acct = self.transport.get_account(account_number)
+            self.store.upsert_account(acct)
+        return serialize(acct)
+
+    def list_bills(self) -> list[dict[str, Any]]:
+        account_number = self._require_account_number()
+        bills = self.store.list_bills(account_number)
+        if not bills:
+            bills = self.transport.get_bills(account_number)
+            for bill in bills:
+                self.store.upsert_bill(bill)
+        return serialize(bills)
+
+    def list_usage(self, fuel: Optional[str] = None, days: int = 7) -> list[dict[str, Any]]:
+        account_number = self._require_account_number()
+        meters = self.store.list_meter_points(account_number)
+        if fuel:
+            fuel_enum = FuelType.ELECTRICITY if fuel.lower().startswith("elec") else FuelType.GAS
+            meters = [m for m in meters if m.fuel_type == fuel_enum]
+        limit = max(1, days) * 48
+        intervals = []
+        for meter in meters:
+            intervals.extend(self.store.list_consumption(meter.meter_id, limit=limit))
+        return serialize(intervals)
+
+    def current_tariffs(self) -> list[dict[str, Any]]:
+        tariffs = self.store.list_tariffs()
+        if not tariffs:
+            tariffs = self.transport.get_tariffs(self._require_account_number())
+            for t in tariffs:
+                self.store.upsert_tariff(t)
+        return serialize(tariffs)
+
+    def list_perks(self) -> list[dict[str, Any]]:
+        perks = self.store.list_perks()
+        if not perks:
+            perks = self.transport.get_perks(self._require_account_number())
+            for p in perks:
+                self.store.upsert_perk(p)
+        return serialize(perks)
+
+    def _get_autopay_safe(self) -> Optional[AutoPaySchedule]:
+        try:
+            return self.transport.get_autopay(self._require_account_number())
+        except Exception:
+            return None
+
+    def explain_summary(self) -> dict[str, Any]:
+        account_number = self._require_account_number()
+        acct = self.store.get_account(account_number)
+        if acct is None:
+            raise NotFoundError(f"Account {account_number} not synced yet. Run 'erniectrl sync' first.")
+        meters = self.store.list_meter_points(account_number)
+        intervals = []
+        for meter in meters:
+            intervals.extend(self.store.list_consumption(meter.meter_id, limit=336))
+        tariffs = self.store.list_tariffs()
+        bills = self.store.list_bills(account_number)
+        return self.explainer.explain_summary(
+            account=acct,
+            intervals=intervals,
+            tariffs=tariffs,
+            bills=bills,
+            autopay=self._get_autopay_safe(),
+        )
+
+    def explain_balance(self) -> dict[str, Any]:
+        account_number = self._require_account_number()
+        acct = self.store.get_account(account_number)
+        if acct is None:
+            raise NotFoundError(f"Account {account_number} not synced yet. Run 'erniectrl sync' first.")
+        return self.explainer.explain_balance(acct, autopay=self._get_autopay_safe())
+
+    def explain_bill(self, bill_id: Optional[str] = None) -> dict[str, Any]:
+        account_number = self._require_account_number()
+        bills = self.store.list_bills(account_number)
+        if not bills:
+            raise NotFoundError("No bills found. Run 'erniectrl sync' first.")
+        if bill_id is None:
+            target = bills[0]
+        else:
+            matches = [b for b in bills if b.statement_id == bill_id]
+            if not matches:
+                raise NotFoundError(f"Bill '{bill_id}' not found.")
+            target = matches[0]
+        return self.explainer.explain_bill(target, tariffs=self.store.list_tariffs(), autopay=self._get_autopay_safe())
+
+    def explain_usage(self, period: str = "week") -> dict[str, Any]:
+        days_map = {"day": 1, "week": 7, "month": 30}
+        days = days_map.get(period, 7)
+        account_number = self._require_account_number()
+        meters = self.store.list_meter_points(account_number)
+        intervals = []
+        for meter in meters:
+            intervals.extend(self.store.list_consumption(meter.meter_id, limit=days * 48))
+        return self.explainer.explain_usage(intervals, tariffs=self.store.list_tariffs())
+
+    def explain_tariff(self) -> dict[str, Any]:
+        tariffs = self.store.list_tariffs()
+        return self.explainer.explain_tariff(tariffs)
+
+    def opt_in_perk(self, session_id: str) -> dict[str, Any]:
+        payload = {"perk_id": session_id, "session_id": session_id, "account_number": self._require_account_number()}
+        return self.guardrails.execute_harmless_perk(
+            MutationType.PERK_OPT_IN,
+            payload,
+            executor=lambda p: self.transport.execute_mutation(MutationType.PERK_OPT_IN, p),
+        )
+
+    def wheel_spin(self) -> dict[str, Any]:
+        payload = {"account_number": self._require_account_number()}
+        return self.guardrails.execute_harmless_perk(
+            MutationType.WHEEL_SPIN,
+            payload,
+            executor=lambda p: self.transport.execute_mutation(MutationType.WHEEL_SPIN, p),
+        )
+
+    def _stage(self, mutation_type: MutationType, payload: dict[str, Any], reason: str = "") -> ActionDraft:
+        key = f"{mutation_type.value}-{uuid.uuid4().hex[:12]}"
+        return self.guardrails.stage_draft(
+            mutation_type=mutation_type,
+            payload=payload,
+            idempotency_key=key,
+            reason=reason,
+        )
+
+    def draft_meter_reading(self, fuel: str, value: float, reason: str = "") -> ActionDraft:
+        fuel_norm = "electricity" if fuel.lower().startswith("elec") else "gas"
+        return self._stage(
+            MutationType.METER_READING,
+            {"account_number": self._require_account_number(), "fuel_type": fuel_norm, "reading": value},
+            reason=reason,
+        )
+
+    def draft_autopay_change(self, amount: float, day: Optional[int] = None, reason: str = "") -> ActionDraft:
+        payload: dict[str, Any] = {"account_number": self._require_account_number(), "amount_gbp": amount}
+        if day is not None:
+            payload["collection_day"] = day
+        return self._stage(MutationType.AUTOPAY_CHANGE, payload, reason=reason)
+
+    def draft_oneoff_payment(self, amount: float, reason: str = "") -> ActionDraft:
+        return self._stage(
+            MutationType.ONEOFF_PAYMENT,
+            {"account_number": self._require_account_number(), "amount_gbp": amount},
+            reason=reason,
+        )
+
+    def draft_refund_request(self, amount: float, reason: str = "") -> ActionDraft:
+        return self._stage(
+            MutationType.REFUND_REQUEST,
+            {"account_number": self._require_account_number(), "amount_gbp": amount},
+            reason=reason,
+        )
+
+    def draft_tariff_switch(self, code: str, reason: str = "") -> ActionDraft:
+        return self._stage(
+            MutationType.TARIFF_SWITCH,
+            {"account_number": self._require_account_number(), "tariff_code": code},
+            reason=reason,
+        )
+
+    def list_drafts(self, status: Optional[str] = None) -> list[ActionDraft]:
+        status_enum = DraftStatus(status) if status else None
+        return self.store.list_drafts(status=status_enum)
+
+    def show_draft(self, draft_id: str) -> ActionDraft:
+        draft = self.store.get_draft(draft_id)
+        if draft is None:
+            raise NotFoundError(f"Draft '{draft_id}' not found.")
+        return draft
+
+    def approve_draft(self, draft_id: str) -> ActionDraft:
+        return self.guardrails.approve_draft(draft_id)
+
+    def reject_draft(self, draft_id: str, reason: str = "") -> ActionDraft:
+        return self.guardrails.reject_draft(draft_id, reason=reason)
+
+    def execute_draft(self, draft_id: str) -> ActionDraft:
+        return self.guardrails.execute_draft(
+            draft_id,
+            executor=lambda d: self.transport.execute_mutation(d.mutation_type, d.payload),
+        )
+
+    def briefing_weekly(self) -> dict[str, Any]:
+        return self.briefing.weekly_digest(
+            self._require_account_number(),
+            autopay=self._get_autopay_safe(),
+        )
+
+    def briefing_watch(self) -> dict[str, Any]:
+        return self.briefing.watch_alerts(self._require_account_number())
+
+    def list_audit(self, limit: int = 20) -> list[dict[str, Any]]:
+        return serialize(self.store.list_audit_log(limit=limit))

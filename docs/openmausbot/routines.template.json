@@ -1,0 +1,16 @@
+{
+  "routines": [
+    {
+      "id": "ernie-weekly-digest",
+      "schedule": "0 9 * * 1",
+      "command": "python3 -m erniectrl.cli --json sync --scope all --days 14 && python3 -m erniectrl.cli --json briefing weekly",
+      "description": "Monday morning plain-English energy digest"
+    },
+    {
+      "id": "ernie-watch-alerts",
+      "schedule": "0 */6 * * *",
+      "command": "python3 -m erniectrl.cli --json sync --scope usage,perks --days 2 && python3 -m erniectrl.cli --json briefing watch",
+      "description": "Check for usage spikes and open Saving Sessions"
+    }
+  ]
+}

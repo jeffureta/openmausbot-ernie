@@ -1,0 +1,13 @@
+data/
+*.db*
+*.sqlite*
+logs/
+.env*
+*.local.*
+inspect_output/
+statements/
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.DS_Store

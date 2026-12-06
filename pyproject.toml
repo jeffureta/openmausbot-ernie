@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "erniectrl"
+version = "0.1.0"
+description = "Octopus Energy account & smart-meter CLI/agent controller with strict draft-first guardrails"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+browser = ["playwright>=1.49"]
+
+[project.scripts]
+erniectrl = "erniectrl.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["erniectrl*"]

@@ -1,0 +1,29 @@
+# Ernie Ubiquitous Language & Domain Glossary
+
+This document defines the canonical domain entities and plain-English terminology used across `erniectrl`.
+
+## Canonical Entities
+
+- **Account** (`AccountSnapshot`): Top-level Octopus Energy customer account (`A-DEMO0001`), holding current balance, status, and linked meter points.
+- **MeterPoint** (`MeterPoint`): A physical electricity or gas supply point identified by an MPAN (electricity) or MPRN (gas), with serial number and smart-meter status.
+- **FuelType** (`FuelType`): `electricity` or `gas`.
+- **ConsumptionInterval** (`ConsumptionInterval`): A half-hourly (or daily) energy usage record in kWh with `start_at`, `end_at`, and `kwh`.
+- **BillStatement** (`BillStatement`): A periodic billing statement with period dates, total amount, and PDF/reference metadata.
+- **TariffAgreement** (`TariffAgreement`): An active or historical energy tariff plan specifying `tariff_code`, `display_name`, `unit_rate_pence` (rate per kWh), `standing_charge_pence` (daily base fee), and `exit_fee_pence`.
+- **AccountBalance**: The monetary balance on an account (stored in pence/integer minor units or GBP float), where positive/credit means *account credit* and negative/debit means *amount owed*.
+- **AutoPaySchedule** (`AutoPaySchedule`): Recurring monthly payment configuration (amount in GBP, collection day `1..28`, active status).
+- **PerkOffer** (`PerkOffer`): Harmless promotional/loyalty perks (e.g., Octoplus perk opt-in, Wheel of Fortune spin) that do not alter billing or contracts.
+- **ActionDraft** (`ActionDraft`): A staged, human-reviewable mutation proposal (`D-001`, `D-002`, ...) with `status` (`pending`, `approved`, `rejected`, `executed`, `failed`) and a unique `idempotency_key`.
+- **AuditEntry** (`AuditEntry`): An immutable, append-only log record of every guardrail decision, draft transition, or direct harmless perk execution.
+- **PlainEnglishBriefing**: A concise, jargon-free summary of account status, usage, bills, and pending drafts translated for everyday understanding.
+
+## UK -> US Energy Glossary
+
+| UK / Octopus Term | Plain-English / US Equivalent |
+| --- | --- |
+| standing charge | daily base fee |
+| Direct Debit | monthly auto-pay |
+| in credit | account credit |
+| in debit | amount owed |
+| unit rate | rate per kWh |
+| MPAN / MPRN | electricity / gas meter ID |

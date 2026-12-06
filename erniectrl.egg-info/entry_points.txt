@@ -1,0 +1,2 @@
+[console_scripts]
+erniectrl = erniectrl.cli:main

@@ -1,0 +1,58 @@
+# Ernie (`openmausbot-ernie`)
+
+Ernie is a plain-American-English Octopus Energy UK assistant and CLI (`erniectrl`). It translates UK energy bills, half-hourly smart meter usage, tariffs, and AutoPay schedules into clear, jargon-free summaries, while enforcing **Strict Draft-First Guardrails** on every financial or account-modifying action.
+
+## Quickstart (Offline Mock Mode)
+
+```bash
+# 1. Configure demo credentials (no network required)
+python3 -m erniectrl.cli auth configure --account A-DEMO0001 --api-key sk_live_DEMO_KEY --transport mock
+
+# 2. Sync mock account, usage, tariffs, bills, and perks
+python3 -m erniectrl.cli sync --scope all --days 30
+
+# 3. Get a plain American English summary
+python3 -m erniectrl.cli explain summary --json
+```
+
+## Live API Key Setup
+
+1. Find your Octopus Energy UK API key (`sk_live_...`) and account number (`A-XXXXXXXX`) in your Octopus Energy online dashboard.
+2. Configure Ernie:
+   ```bash
+   python3 -m erniectrl.cli auth configure --account A-XXXXXXXX --api-key sk_live_DEMO_KEY --transport auto
+   ```
+   Credentials are stored locally with `0600` permissions in `./data/config.json`.
+
+## Playwright Fallback (Web-Only Actions)
+
+For actions not exposed by the Octopus REST/GraphQL API (such as AutoPay changes, one-off payments, refund requests, or tariff switches), Ernie uses a local Playwright browser session:
+
+```bash
+python3 -m erniectrl.cli auth browser-login
+```
+
+## Strict Draft-First Guardrails
+
+All account-modifying actions (`meter draft-reading`, `autopay draft-change`, `payment draft-oneoff`, `refund draft-request`, `tariff draft-switch`) create a `pending` draft first:
+
+```bash
+python3 -m erniectrl.cli meter draft-reading --fuel elec --value 12345.6 --json
+python3 -m erniectrl.cli drafts approve <draft_id> --json
+python3 -m erniectrl.cli drafts execute <draft_id> --json
+```
+
+Harmless perks (`perks opt-in`, `perks wheel-spin`) execute directly and are logged to the append-only audit log (`erniectrl audit list`).
+
+## OpenMausBot Wiring
+
+See `docs/openmausbot/` for sanitized templates:
+- `docs/openmausbot/SOUL.template.md`
+- `docs/openmausbot/SKILL.template.md`
+- `docs/openmausbot/routines.template.json`
+
+## Running Tests
+
+```bash
+python3 -m unittest discover -s tests -v
+```
