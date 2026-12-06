@@ -7,6 +7,9 @@ description: Manage Octopus Energy UK accounts via erniectrl with plain American
 
 Use `python3 -m erniectrl.cli --json ...` for all operations:
 
+0. **Authentication**:
+   - Primary live setup (recommended; `/api-access/` may 404 on newer accounts): `auth login --email user@example.com` (prompts for password or reads `ERNIE_PASSWORD` / `--password-stdin`)
+   - Alternative API key setup: `auth configure --account A-XXXXXXXX --api-key sk_live_DEMO_KEY --transport auto`
 1. **Sync & Explain**:
    - `sync --scope all --days 30`
    - `explain summary` / `explain balance` / `explain bill` / `explain usage --period week` / `explain tariff`

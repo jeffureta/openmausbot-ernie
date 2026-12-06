@@ -65,21 +65,39 @@ class ErnieService:
         self.briefing = BriefingEngine(self.store, self.explainer)
         self.transport = transport or self._build_transport(self.config)
 
+    def _persist_refresh_token(self, new_refresh_token: str) -> None:
+        self.config.refresh_token = new_refresh_token
+        save_config(self.config)
+
     def _build_transport(self, config: ErnieConfig) -> OctopusTransport:
         mode = (config.transport or "auto").lower()
         account = config.account_number or "A-DEMO0001"
         if mode == "mock":
             return MockOctopusTransport(account_number=account)
         if mode == "api":
-            if not config.api_key:
-                raise AuthError("Octopus API key is not configured.")
-            return OctopusApiClient(api_key=config.api_key)
+            if not config.has_credentials:
+                raise AuthError("Octopus credentials (API key, refresh token, or email/password) are not configured.")
+            return OctopusApiClient(
+                api_key=config.api_key,
+                account_number=account,
+                email=config.email,
+                password=config.password,
+                refresh_token=config.refresh_token,
+                on_token_refresh=self._persist_refresh_token,
+            )
         # auto / hybrid
-        if not config.api_key:
+        if not config.has_credentials:
             return MockOctopusTransport(account_number=account)
-        api_client = OctopusApiClient(api_key=config.api_key)
+        api_client = OctopusApiClient(
+            api_key=config.api_key,
+            account_number=account,
+            email=config.email,
+            password=config.password,
+            refresh_token=config.refresh_token,
+            on_token_refresh=self._persist_refresh_token,
+        )
         browser_driver = PlaywrightFallbackDriver(
-            storage_dir=config.data_dir / "browser_state",
+            profile_dir=config.data_dir / "browser_state",
             chrome_path=config.chrome_path,
         )
         return HybridOctopusTransport(api_client=api_client, browser_driver=browser_driver)
@@ -108,30 +126,73 @@ class ErnieService:
             "config_path": str(path),
         }
 
+    def login_with_password(
+        self,
+        email: str,
+        password: str,
+        account_number: str = "",
+        transport: str = "auto",
+    ) -> dict[str, Any]:
+        clean_email = email.strip()
+        client = OctopusApiClient(email=clean_email, password=password)
+        auth_result = client.authenticate_with_password(clean_email, password)
+        acct = account_number.strip()
+        if not acct:
+            accounts = client.discover_accounts()
+            if not accounts:
+                raise AuthError("No Octopus accounts found for this email.")
+            acct = accounts[0]
+        self.config.email = clean_email
+        self.config.refresh_token = auth_result["refresh_token"]
+        self.config.password = ""
+        self.config.account_number = acct
+        self.config.transport = transport.strip().lower()
+        path = save_config(self.config)
+        self.transport = self._build_transport(self.config)
+        return {
+            "account_number": acct,
+            "email": self.config.email,
+            "transport": self.config.transport,
+            "auth_method": "kraken_email",
+            "config_path": str(path),
+        }
+
     def auth_status(self) -> dict[str, Any]:
+        if self.config.api_key:
+            auth_method = "api_key"
+        elif self.config.refresh_token or self.config.email:
+            auth_method = "kraken_email"
+        else:
+            auth_method = "none"
         return {
             "account_number": self.config.account_number or None,
+            "email": self.config.email or None,
             "has_api_key": bool(self.config.api_key),
+            "has_refresh_token": bool(self.config.refresh_token),
+            "auth_method": auth_method,
             "transport": self.config.transport,
             "data_dir": str(self.config.data_dir),
         }
 
     def auth_logout(self) -> dict[str, Any]:
         self.config.api_key = ""
+        self.config.email = ""
+        self.config.password = ""
+        self.config.refresh_token = ""
         self.config.account_number = ""
         save_config(self.config)
         return {"logged_out": True}
 
     def browser_login(self) -> dict[str, Any]:
         driver = PlaywrightFallbackDriver(
-            storage_dir=self.config.data_dir / "browser_state",
+            profile_dir=self.config.data_dir / "browser_state",
             chrome_path=self.config.chrome_path,
         )
-        return driver.login()
+        return driver.browser_login()
 
     def inspect_portal(self, out_dir: str | Path = "./inspect_output") -> dict[str, Any]:
         driver = PlaywrightFallbackDriver(
-            storage_dir=self.config.data_dir / "browser_state",
+            profile_dir=self.config.data_dir / "browser_state",
             chrome_path=self.config.chrome_path,
         )
         return driver.inspect(out_dir=Path(out_dir))

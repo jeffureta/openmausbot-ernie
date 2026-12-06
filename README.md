@@ -15,14 +15,21 @@ python3 -m erniectrl.cli sync --scope all --days 30
 python3 -m erniectrl.cli explain summary --json
 ```
 
-## Live API Key Setup
+## Live Account Setup
 
-1. Find your Octopus Energy UK API key (`sk_live_...`) and account number (`A-XXXXXXXX`) in your Octopus Energy online dashboard.
-2. Configure Ernie:
-   ```bash
-   python3 -m erniectrl.cli auth configure --account A-XXXXXXXX --api-key sk_live_DEMO_KEY --transport auto
-   ```
-   Credentials are stored locally with `0600` permissions in `./data/config.json`.
+Log in with your Octopus Energy UK email and password (recommended, as `/api-access/` may 404 on newer accounts):
+
+```bash
+python3 -m erniectrl.cli auth login --email user@example.com
+```
+
+Ernie will prompt for your password (or read from `ERNIE_PASSWORD` / `--password-stdin`), discover your account number automatically, and store only the refresh token with `0600` permissions in `./data/config.json`.
+
+Alternatively, if you have an API key (`sk_live_...`) and account number (`A-XXXXXXXX`):
+
+```bash
+python3 -m erniectrl.cli auth configure --account A-XXXXXXXX --api-key sk_live_DEMO_KEY --transport auto
+```
 
 ## Playwright Fallback (Web-Only Actions)
 

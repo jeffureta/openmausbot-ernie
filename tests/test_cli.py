@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import tempfile
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 from erniectrl.cli import main
 
@@ -65,6 +67,42 @@ class TestCli(unittest.TestCase):
         self.assertIn("error_code", res)
         self.assertIn("message", res)
         self.assertIn("hint", res)
+
+    def test_auth_login_password_stdin_and_error_hint(self) -> None:
+        with patch("erniectrl.service.ErnieService.login_with_password") as mock_login:
+            mock_login.return_value = {
+                "account_number": "A-DEMO0001",
+                "email": "user@example.com",
+                "transport": "auto",
+                "auth_method": "kraken_email",
+                "config_path": "/tmp/config.json",
+            }
+            with patch("sys.stdin", io.StringIO("my-secret-pw\n")):
+                code, res = self._run_cli([
+                    "auth", "login",
+                    "--email", "user@example.com",
+                    "--password-stdin",
+                ])
+        self.assertEqual(code, 0)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["data"]["auth_method"], "kraken_email")
+        mock_login.assert_called_once_with(
+            email="user@example.com",
+            password="my-secret-pw",
+            account_number="",
+            transport="auto",
+        )
+
+        with patch("sys.stdin", io.StringIO("")):
+            code, res = self._run_cli([
+                "auth", "login",
+                "--email", "user@example.com",
+                "--password-stdin",
+            ])
+        self.assertNotEqual(code, 0)
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["error_code"], "AuthError")
+        self.assertIn("erniectrl auth login --email <email>", res["hint"])
 
 
 if __name__ == "__main__":
