@@ -22,6 +22,8 @@ class TestErnieConfig(unittest.TestCase):
         self.assertIsNone(cfg.profile_dir)
         self.assertEqual(cfg.browser_channel, "chrome")
         self.assertFalse(cfg.browser_session)
+        self.assertEqual(cfg.eta_threshold_seconds, 10.0)
+        self.assertEqual(cfg.browser_timeout_ms, 20_000)
         self.assertEqual(cfg.resolved_profile_dir, cfg.data_dir / "chrome-profile")
 
     def test_has_credentials(self):
@@ -142,6 +144,36 @@ class TestErnieConfig(unittest.TestCase):
             self.assertEqual(raw["profile_dir"], str(custom_profile))
             self.assertEqual(raw["browser_channel"], "chrome")
             self.assertTrue(raw["browser_session"])
+
+    def test_eta_threshold_and_browser_timeout_env_and_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cfg_file = tmp_path / "config.json"
+            cfg_file.write_text(
+                json.dumps(
+                    {
+                        "eta_threshold_seconds": 15.5,
+                        "browser_timeout_ms": 35000,
+                    }
+                )
+            )
+            cfg_from_file = load_config(data_dir=tmp_path, env={})
+            self.assertEqual(cfg_from_file.eta_threshold_seconds, 15.5)
+            self.assertEqual(cfg_from_file.browser_timeout_ms, 35000)
+
+            env = {
+                "ERNIE_DATA_DIR": str(tmp_path),
+                "ERNIE_ETA_THRESHOLD_SECONDS": "7.5",
+                "ERNIE_BROWSER_TIMEOUT_MS": "12000",
+            }
+            cfg_from_env = load_config(env=env)
+            self.assertEqual(cfg_from_env.eta_threshold_seconds, 7.5)
+            self.assertEqual(cfg_from_env.browser_timeout_ms, 12000)
+
+            saved_path = save_config(cfg_from_env)
+            raw = json.loads(saved_path.read_text(encoding="utf-8"))
+            self.assertEqual(raw["eta_threshold_seconds"], 7.5)
+            self.assertEqual(raw["browser_timeout_ms"], 12000)
 
 
 if __name__ == "__main__":

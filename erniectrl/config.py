@@ -24,6 +24,8 @@ class ErnieConfig:
     profile_dir: Optional[Path] = None
     browser_channel: str = "chrome"
     browser_session: bool = False
+    eta_threshold_seconds: float = 10.0
+    browser_timeout_ms: int = 20_000
 
     def __post_init__(self) -> None:
         if isinstance(self.data_dir, str):
@@ -95,6 +97,16 @@ def load_config(
             environ.get("ERNIE_BROWSER_SESSION", "").strip().lower() in {"1", "true", "yes"}
             if "ERNIE_BROWSER_SESSION" in environ
             else bool(file_data.get("browser_session", False))
+        ),
+        eta_threshold_seconds=(
+            float(environ["ERNIE_ETA_THRESHOLD_SECONDS"])
+            if environ.get("ERNIE_ETA_THRESHOLD_SECONDS")
+            else float(file_data.get("eta_threshold_seconds", 10.0))
+        ),
+        browser_timeout_ms=(
+            int(environ["ERNIE_BROWSER_TIMEOUT_MS"])
+            if environ.get("ERNIE_BROWSER_TIMEOUT_MS")
+            else int(file_data.get("browser_timeout_ms", 20_000))
         ),
     )
 

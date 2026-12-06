@@ -89,12 +89,24 @@ class PlaywrightFallbackDriver:
         chrome_path: Optional[str] = None,
         browser_channel: Optional[str] = "chrome",
         redactor: Optional[PiiRedactor] = None,
+        operation_timeout_ms: int = 20_000,
     ) -> None:
         self._profile_dir = Path(profile_dir)
         self._chrome_path = chrome_path
         self._browser_channel = browser_channel
         self._redactor = redactor or PiiRedactor()
+        self._operation_timeout_ms = operation_timeout_ms
         self._popen: Callable[..., Any] = subprocess.Popen
+
+    def _configure_page(self, page: Any) -> None:
+        if hasattr(page, "set_default_timeout"):
+            page.set_default_timeout(self._operation_timeout_ms)
+
+    def _raise_if_timeout(self, exc: Exception) -> None:
+        if isinstance(exc, TimeoutError) or "Timeout" in type(exc).__name__:
+            raise TransportError(
+                f"Browser operation timed out after {self._operation_timeout_ms / 1000:.1f}s: {exc}"
+            ) from exc
 
     def _import_sync_playwright(self) -> Any:
         try:
@@ -231,7 +243,12 @@ class PlaywrightFallbackDriver:
             ctx = self._launch_context(pw, headless=True, channel=channel)
             try:
                 page = ctx.pages[0] if ctx.pages else ctx.new_page()
-                page.goto(self.BASE_URL, wait_until="domcontentloaded")
+                self._configure_page(page)
+                page.goto(
+                    self.BASE_URL,
+                    wait_until="domcontentloaded",
+                    timeout=self._operation_timeout_ms,
+                )
                 current_url = page.url or ""
                 authenticated = "/login" not in current_url.lower()
 
@@ -283,6 +300,9 @@ class PlaywrightFallbackDriver:
                     "jwt_token": jwt_token,
                     "api_key": api_key,
                 }
+            except Exception as exc:
+                self._raise_if_timeout(exc)
+                raise
             finally:
                 ctx.close()
 
@@ -299,31 +319,52 @@ class PlaywrightFallbackDriver:
             ctx = self._launch_context(pw, headless=True, channel=channel)
             try:
                 page = ctx.pages[0] if ctx.pages else ctx.new_page()
-                page.goto(self.BASE_URL, wait_until="domcontentloaded")
+                self._configure_page(page)
+                page.goto(
+                    self.BASE_URL,
+                    wait_until="domcontentloaded",
+                    timeout=self._operation_timeout_ms,
+                )
                 if "/login" in (page.url or "").lower():
                     raise AuthError("Browser session is not authenticated (redirected to login).")
 
                 _, jwt_token, _, _ = self._collect_storage_and_cookies(ctx, page)
                 result = page.evaluate(
-                    """async ([url, query, variables, jwt]) => {
+                    """async ([url, query, variables, jwt, timeoutMs]) => {
                         const headers = {"Content-Type": "application/json"};
                         if (jwt) headers["Authorization"] = `JWT ${jwt}`;
-                        const resp = await fetch(url, {
-                            method: "POST",
-                            credentials: "include",
-                            headers,
-                            body: JSON.stringify({ query, variables }),
-                        });
-                        let body = {};
+                        const controller = new AbortController();
+                        const timer = setTimeout(() => controller.abort(), timeoutMs);
                         try {
-                            body = await resp.json();
-                        } catch (e) {
-                            body = {};
+                            const resp = await fetch(url, {
+                                method: "POST",
+                                credentials: "include",
+                                headers,
+                                body: JSON.stringify({ query, variables }),
+                                signal: controller.signal,
+                            });
+                            let body = {};
+                            try {
+                                body = await resp.json();
+                            } catch (e) {
+                                body = {};
+                            }
+                            return { status: resp.status, body };
+                        } catch (err) {
+                            if (err && (err.name === "AbortError" || controller.signal.aborted)) {
+                                return { status: 0, aborted: true, body: {} };
+                            }
+                            throw err;
+                        } finally {
+                            clearTimeout(timer);
                         }
-                        return { status: resp.status, body };
                     }""",
-                    [self.GRAPHQL_URL, query, variables or {}, jwt_token],
+                    [self.GRAPHQL_URL, query, variables or {}, jwt_token, self._operation_timeout_ms],
                 )
+                if isinstance(result, dict) and result.get("aborted"):
+                    raise TransportError(
+                        f"Browser operation timed out after {self._operation_timeout_ms / 1000:.1f}s: GraphQL fetch aborted."
+                    )
                 status = result.get("status", 0) if isinstance(result, dict) else 0
                 if status in (401, 403):
                     raise AuthError(f"GraphQL request rejected with HTTP {status}.")
@@ -333,6 +374,9 @@ class PlaywrightFallbackDriver:
                 if status >= 400:
                     raise TransportError(f"GraphQL HTTP error {status}.")
                 return body.get("data", {}) if isinstance(body, dict) else {}
+            except Exception as exc:
+                self._raise_if_timeout(exc)
+                raise
             finally:
                 ctx.close()
 
@@ -359,8 +403,13 @@ class PlaywrightFallbackDriver:
             ctx = self._launch_context(pw, headless=True)
             try:
                 page = ctx.pages[0] if ctx.pages else ctx.new_page()
+                self._configure_page(page)
                 page.on("response", lambda resp: xhr_urls.append(resp.url))
-                page.goto(url, wait_until="domcontentloaded")
+                page.goto(
+                    url,
+                    wait_until="domcontentloaded",
+                    timeout=self._operation_timeout_ms,
+                )
                 title = page.title()
                 snippet = page.inner_text("body")[:500]
                 payload = self.redact_capture(
@@ -379,6 +428,9 @@ class PlaywrightFallbackDriver:
                         encoding="utf-8",
                     )
                 return payload
+            except Exception as exc:
+                self._raise_if_timeout(exc)
+                raise
             finally:
                 ctx.close()
 
@@ -403,12 +455,20 @@ class PlaywrightFallbackDriver:
             ctx = self._launch_context(pw, headless=True)
             try:
                 page = ctx.pages[0] if ctx.pages else ctx.new_page()
-                page.goto(self.BASE_URL, wait_until="domcontentloaded")
+                self._configure_page(page)
+                page.goto(
+                    self.BASE_URL,
+                    wait_until="domcontentloaded",
+                    timeout=self._operation_timeout_ms,
+                )
                 return {
                     "status": "browser_executed",
                     "mutation_type": mutation_type.value,
                     "payload": self._redactor.redact_dict(payload),
                     "url": self._redactor.redact(page.url),
                 }
+            except Exception as exc:
+                self._raise_if_timeout(exc)
+                raise
             finally:
                 ctx.close()
