@@ -103,6 +103,45 @@ class TestCli(unittest.TestCase):
         self.assertFalse(res["ok"])
         self.assertEqual(res["error_code"], "AuthError")
         self.assertIn("erniectrl auth login --email <email>", res["hint"])
+        self.assertIn("'erniectrl auth login'", res["hint"])
+
+    def test_auth_login_without_email_dispatches_to_browser_login(self) -> None:
+        with patch("erniectrl.service.ErnieService.browser_login") as mock_browser:
+            mock_browser.return_value = {"auth_method": "browser_session", "login_mode": "native"}
+            code, res = self._run_cli([
+                "auth", "login",
+                "--timeout", "180",
+                "--channel", "chrome",
+                "--account", "A-DEMO0001",
+                "--transport", "auto",
+            ])
+        self.assertEqual(code, 0)
+        self.assertTrue(res["ok"])
+        mock_browser.assert_called_once_with(
+            timeout_seconds=180,
+            channel="chrome",
+            account_number="A-DEMO0001",
+            transport="auto",
+        )
+
+    def test_auth_browser_login_dispatches_to_browser_login(self) -> None:
+        with patch("erniectrl.service.ErnieService.browser_login") as mock_browser:
+            mock_browser.return_value = {"auth_method": "browser_session", "login_mode": "native"}
+            code, res = self._run_cli([
+                "auth", "browser-login",
+                "--timeout", "120",
+                "--channel", "msedge",
+                "--account", "A-DEMO0002",
+                "--transport", "api",
+            ])
+        self.assertEqual(code, 0)
+        self.assertTrue(res["ok"])
+        mock_browser.assert_called_once_with(
+            timeout_seconds=120,
+            channel="msedge",
+            account_number="A-DEMO0002",
+            transport="api",
+        )
 
 
 if __name__ == "__main__":

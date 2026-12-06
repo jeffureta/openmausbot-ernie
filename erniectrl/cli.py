@@ -17,7 +17,10 @@ def _error_payload(err: Exception) -> dict[str, Any]:
     code = err.__class__.__name__
     hint = "Run 'erniectrl --help' for usage."
     if code == "AuthError":
-        hint = "Run 'erniectrl auth login --email <email>' or 'erniectrl auth configure --account <num> --api-key <key>'."
+        hint = (
+            "Run 'erniectrl auth login', 'erniectrl auth login --email <email>', "
+            "or 'erniectrl auth configure --account <num> --api-key <key>'."
+        )
     elif code == "NotFoundError":
         hint = "Verify the ID or run 'erniectrl sync' first."
     elif code == "GuardrailError":
@@ -55,13 +58,19 @@ def _build_parser() -> argparse.ArgumentParser:
     auth_cfg.add_argument("--account", required=True)
     auth_cfg.add_argument("--api-key", required=True)
     auth_cfg.add_argument("--transport", choices=["auto", "api", "mock"], default="auto")
-    auth_login = auth_sub.add_parser("login", help="Login with Octopus Energy email and password")
-    auth_login.add_argument("--email", required=True)
+    auth_login = auth_sub.add_parser("login", help="Login with Octopus Energy (native browser or email/password)")
+    auth_login.add_argument("--email", default="")
     auth_login.add_argument("--account", default="")
     auth_login.add_argument("--transport", choices=["auto", "api", "mock"], default="auto")
     auth_login.add_argument("--password-stdin", action="store_true")
+    auth_login.add_argument("--timeout", type=int, default=300)
+    auth_login.add_argument("--channel", default=None)
     auth_sub.add_parser("status", help="Show auth status")
-    auth_sub.add_parser("browser-login", help="Login via Playwright browser")
+    auth_browser = auth_sub.add_parser("browser-login", help="Login via Playwright browser")
+    auth_browser.add_argument("--timeout", type=int, default=300)
+    auth_browser.add_argument("--channel", default=None)
+    auth_browser.add_argument("--account", default="")
+    auth_browser.add_argument("--transport", choices=["auto", "api", "mock"], default="auto")
     auth_sub.add_parser("logout", help="Clear stored credentials")
 
     # sync
@@ -185,22 +194,34 @@ def _dispatch(args: argparse.Namespace, service: ErnieService) -> Any:
         if args.auth_cmd == "configure":
             return service.configure_auth(args.account, args.api_key, args.transport)
         if args.auth_cmd == "login":
-            if args.password_stdin:
-                password = sys.stdin.read().strip()
-            else:
-                password = os.environ.get("ERNIE_PASSWORD") or getpass.getpass("Octopus Energy password: ")
-            if not password:
-                raise AuthError("Password is required for auth login.")
-            return service.login_with_password(
-                email=args.email,
-                password=password,
+            if args.email:
+                if args.password_stdin:
+                    password = sys.stdin.read().strip()
+                else:
+                    password = os.environ.get("ERNIE_PASSWORD") or getpass.getpass("Octopus Energy password: ")
+                if not password:
+                    raise AuthError("Password is required for auth login.")
+                return service.login_with_password(
+                    email=args.email,
+                    password=password,
+                    account_number=args.account,
+                    transport=args.transport,
+                )
+            return service.browser_login(
+                timeout_seconds=args.timeout,
+                channel=args.channel,
                 account_number=args.account,
                 transport=args.transport,
             )
         if args.auth_cmd == "status":
             return service.auth_status()
         if args.auth_cmd == "browser-login":
-            return service.browser_login()
+            return service.browser_login(
+                timeout_seconds=args.timeout,
+                channel=args.channel,
+                account_number=args.account,
+                transport=args.transport,
+            )
         if args.auth_cmd == "logout":
             return service.auth_logout()
     if cmd == "sync":

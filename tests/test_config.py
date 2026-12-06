@@ -19,6 +19,10 @@ class TestErnieConfig(unittest.TestCase):
         self.assertFalse(cfg.has_credentials)
         self.assertEqual(cfg.transport, "auto")
         self.assertIsNone(cfg.chrome_path)
+        self.assertIsNone(cfg.profile_dir)
+        self.assertEqual(cfg.browser_channel, "chrome")
+        self.assertFalse(cfg.browser_session)
+        self.assertEqual(cfg.resolved_profile_dir, cfg.data_dir / "chrome-profile")
 
     def test_has_credentials(self):
         self.assertFalse(ErnieConfig().has_credentials)
@@ -27,6 +31,7 @@ class TestErnieConfig(unittest.TestCase):
         self.assertFalse(ErnieConfig(email="user@example.com").has_credentials)
         self.assertFalse(ErnieConfig(password="secret").has_credentials)
         self.assertTrue(ErnieConfig(email="user@example.com", password="secret").has_credentials)
+        self.assertTrue(ErnieConfig(browser_session=True).has_credentials)
 
     def test_env_overrides_file(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -91,6 +96,52 @@ class TestErnieConfig(unittest.TestCase):
             self.assertEqual(loaded.refresh_token, "rt_demo")
             self.assertEqual(loaded.password, "")
             self.assertEqual(loaded.transport, "api")
+
+    def test_profile_dir_and_browser_session_env_and_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cfg_file = tmp_path / "config.json"
+            cfg_file.write_text(
+                json.dumps(
+                    {
+                        "profile_dir": str(tmp_path / "file-profile"),
+                        "browser_channel": "chromium",
+                        "browser_session": False,
+                    }
+                )
+            )
+            cfg_from_file = load_config(data_dir=tmp_path, env={})
+            self.assertEqual(cfg_from_file.profile_dir, tmp_path / "file-profile")
+            self.assertEqual(cfg_from_file.resolved_profile_dir, tmp_path / "file-profile")
+            self.assertEqual(cfg_from_file.browser_channel, "chromium")
+            self.assertFalse(cfg_from_file.browser_session)
+
+            env = {
+                "ERNIE_DATA_DIR": str(tmp_path),
+                "ERNIE_PROFILE_DIR": str(tmp_path / "env-profile"),
+                "ERNIE_BROWSER_CHANNEL": "msedge",
+                "ERNIE_BROWSER_SESSION": "yes",
+            }
+            cfg_from_env = load_config(env=env)
+            self.assertEqual(cfg_from_env.profile_dir, tmp_path / "env-profile")
+            self.assertEqual(cfg_from_env.browser_channel, "msedge")
+            self.assertTrue(cfg_from_env.browser_session)
+
+    def test_save_config_serializes_profile_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            custom_profile = tmp_path / "my-profile"
+            cfg = ErnieConfig(
+                data_dir=tmp_path,
+                profile_dir=custom_profile,
+                browser_channel="chrome",
+                browser_session=True,
+            )
+            saved_path = save_config(cfg)
+            raw = json.loads(saved_path.read_text(encoding="utf-8"))
+            self.assertEqual(raw["profile_dir"], str(custom_profile))
+            self.assertEqual(raw["browser_channel"], "chrome")
+            self.assertTrue(raw["browser_session"])
 
 
 if __name__ == "__main__":

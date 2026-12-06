@@ -41,6 +41,7 @@ class OctopusApiClient:
         on_token_refresh: Optional[Callable[[str], None]] = None,
         timeout_seconds: float = 15.0,
         max_retries: int = 2,
+        graphql_executor: Optional[Callable[[str, dict[str, Any]], dict[str, Any]]] = None,
     ) -> None:
         self._api_key = api_key
         self._account_number = account_number
@@ -50,9 +51,14 @@ class OctopusApiClient:
         self._on_token_refresh = on_token_refresh
         self._timeout = timeout_seconds
         self._max_retries = max(1, max_retries)
+        self._graphql_executor = graphql_executor
         self._jwt_token: Optional[str] = None
         self._account_cache: dict[str, dict[str, Any]] = {}
         self._graphql_account_cache: dict[str, dict[str, Any]] = {}
+
+    @property
+    def has_api_credentials(self) -> bool:
+        return bool(self._api_key or self._refresh_token or (self._email and self._password))
 
     def _basic_auth_header(self) -> str:
         if not self._api_key:
@@ -179,6 +185,8 @@ class OctopusApiClient:
         return any(marker in text for marker in ("kt-ct-1124", "expired", "invalid jwt"))
 
     def _graphql(self, query: str, variables: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+        if self._graphql_executor is not None:
+            return self._graphql_executor(query, variables or {})
         for attempt in range(2):
             token = self._get_jwt_token()
             try:

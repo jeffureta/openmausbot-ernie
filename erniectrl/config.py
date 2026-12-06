@@ -21,15 +21,32 @@ class ErnieConfig:
     transport: str = "auto"
     data_dir: Path = Path("./data")
     chrome_path: Optional[str] = None
+    profile_dir: Optional[Path] = None
+    browser_channel: str = "chrome"
+    browser_session: bool = False
 
     def __post_init__(self) -> None:
         if isinstance(self.data_dir, str):
             self.data_dir = Path(self.data_dir)
+        if isinstance(self.profile_dir, str) and self.profile_dir:
+            self.profile_dir = Path(self.profile_dir)
+        elif self.profile_dir == "":
+            self.profile_dir = None
+
+    @property
+    def resolved_profile_dir(self) -> Path:
+        """Return explicit profile_dir if set, else <data_dir>/chrome-profile."""
+        return self.profile_dir if self.profile_dir is not None else self.data_dir / "chrome-profile"
 
     @property
     def has_credentials(self) -> bool:
         """Return True if any valid credential set is configured."""
-        return bool(self.api_key or self.refresh_token or (self.email and self.password))
+        return bool(
+            self.api_key
+            or self.refresh_token
+            or (self.email and self.password)
+            or self.browser_session
+        )
 
 
 def load_config(
@@ -66,6 +83,19 @@ def load_config(
             environ.get("ERNIE_CHROME_PATH")
             or (str(file_data["chrome_path"]) if file_data.get("chrome_path") else None)
         ),
+        profile_dir=(
+            Path(environ["ERNIE_PROFILE_DIR"])
+            if environ.get("ERNIE_PROFILE_DIR")
+            else (Path(str(file_data["profile_dir"])) if file_data.get("profile_dir") else None)
+        ),
+        browser_channel=str(
+            environ.get("ERNIE_BROWSER_CHANNEL") or file_data.get("browser_channel") or "chrome"
+        ),
+        browser_session=(
+            environ.get("ERNIE_BROWSER_SESSION", "").strip().lower() in {"1", "true", "yes"}
+            if "ERNIE_BROWSER_SESSION" in environ
+            else bool(file_data.get("browser_session", False))
+        ),
     )
 
 
@@ -76,6 +106,7 @@ def save_config(config: ErnieConfig, path: Optional[Path | str] = None) -> Path:
     payload = asdict(config)
     payload.pop("password", None)
     payload["data_dir"] = str(config.data_dir)
+    payload["profile_dir"] = str(config.profile_dir) if config.profile_dir is not None else None
     target.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
     os.chmod(target, 0o600)
     return target
