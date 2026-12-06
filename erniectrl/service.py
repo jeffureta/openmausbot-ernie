@@ -66,6 +66,7 @@ class ErnieService:
         self.explainer = PlainAmericanExplainer()
         self.briefing = BriefingEngine(self.store, self.explainer)
         self._transport: Optional[OctopusTransport] = transport
+        self._auto_recover_attempted: bool = False
 
     @property
     def transport(self) -> OctopusTransport:
@@ -96,6 +97,10 @@ class ErnieService:
         if mode == "mock":
             return MockOctopusTransport(account_number=account)
         if not config.has_credentials:
+            if self._try_auto_recover_session():
+                config = self.config
+                account = config.account_number or "A-DEMO0001"
+        if not config.has_credentials:
             raise AuthError("Octopus credentials (API key, refresh token, or email/password) are not configured.")
         if mode == "api":
             return OctopusApiClient(
@@ -125,11 +130,22 @@ class ErnieService:
         mode = (self.config.transport or "auto").lower()
         if mode != "mock":
             if not self.config.has_credentials:
+                self._try_auto_recover_session()
+            if not self.config.has_credentials:
                 raise AuthError("Octopus credentials (API key, refresh token, or email/password) are not configured.")
             if not self.config.account_number:
                 raise AuthError("Octopus account number is not configured. Run `erniectrl auth` or `erniectrl doctor`.")
             return self.config.account_number
         return self.config.account_number or "A-DEMO0001"
+
+    def _resolve_read_account(self) -> tuple[str, bool]:
+        mode = (self.config.transport or "auto").lower()
+        if mode == "mock" or self.config.has_credentials:
+            return (self._require_account_number(), False)
+        cached_acct = self.config.account_number or self.store.get_latest_account_number()
+        if cached_acct:
+            return (cached_acct, True)
+        return (self._require_account_number(), False)
 
     def configure_auth(
         self,
@@ -244,6 +260,66 @@ class ErnieService:
             "config_path": str(path),
         }
 
+    def recover_browser_session(
+        self,
+        *,
+        channel: Optional[str] = None,
+        account_number: str = "",
+        transport: Optional[str] = None,
+    ) -> dict[str, Any]:
+        profile_dir = self.config.resolved_profile_dir
+        if not profile_dir.exists():
+            raise AuthError("No existing Chrome profile found. Run `erniectrl auth login` to sign in.")
+        if (profile_dir / "SingletonLock").exists():
+            raise AuthError("Chrome profile is currently locked. Close Chrome and re-run `erniectrl auth recover`.")
+        driver = self._build_browser_driver()
+        session = driver.extract_session(channel=channel)
+        if not session.get("authenticated"):
+            raise AuthError(
+                "Existing Chrome profile does not have an active Octopus Energy session. "
+                "Run `erniectrl auth login` to sign in again."
+            )
+        if session.get("refresh_token"):
+            self.config.refresh_token = str(session["refresh_token"])
+        if session.get("api_key"):
+            self.config.api_key = str(session["api_key"])
+        resolved_account = (
+            account_number.strip()
+            or str(session.get("account_number") or "")
+            or self.config.account_number
+        )
+        if resolved_account:
+            self.config.account_number = resolved_account
+        self.config.browser_session = True
+        self.config.password = ""
+        self.config.transport = (transport or self.config.transport or "auto").strip().lower()
+        path = save_config(self.config)
+        self.transport = self._build_transport(self.config)
+        return {
+            "account_number": self.config.account_number,
+            "transport": self.config.transport,
+            "auth_method": "browser_session",
+            "recovered": True,
+            "has_refresh_token": bool(self.config.refresh_token),
+            "profile_dir": str(self.config.resolved_profile_dir),
+            "config_path": str(path),
+        }
+
+    def _try_auto_recover_session(self) -> bool:
+        if self._auto_recover_attempted:
+            return False
+        self._auto_recover_attempted = True
+        if (self.config.transport or "auto").lower() == "mock" or self.config.has_credentials:
+            return False
+        profile_dir = self.config.resolved_profile_dir
+        if not profile_dir.exists() or (profile_dir / "SingletonLock").exists():
+            return False
+        try:
+            self.recover_browser_session()
+            return self.config.has_credentials
+        except Exception:
+            return False
+
     def inspect_portal(self, out_dir: str | Path = "./inspect_output") -> dict[str, Any]:
         driver = PlaywrightFallbackDriver(
             profile_dir=self.config.data_dir / "browser_state",
@@ -332,24 +408,31 @@ class ErnieService:
         return counts
 
     def get_account(self) -> dict[str, Any]:
-        account_number = self._require_account_number()
+        account_number, offline = self._resolve_read_account()
         acct = self.store.get_account(account_number)
         if acct is None:
+            if offline:
+                raise AuthError("Octopus credentials are not configured and no cached data is available for this command.")
             acct = self.transport.get_account(account_number)
             self.store.upsert_account(acct)
-        return serialize(acct)
+        res = serialize(acct)
+        if offline:
+            res["cached_offline"] = True
+        return res
 
     def list_bills(self) -> list[dict[str, Any]]:
-        account_number = self._require_account_number()
+        account_number, offline = self._resolve_read_account()
         bills = self.store.list_bills(account_number)
         if not bills:
+            if offline:
+                raise AuthError("Octopus credentials are not configured and no cached data is available for this command.")
             bills = self.transport.get_bills(account_number)
             for bill in bills:
                 self.store.upsert_bill(bill)
         return serialize(bills)
 
     def list_usage(self, fuel: Optional[str] = None, days: int = 7) -> list[dict[str, Any]]:
-        account_number = self._require_account_number()
+        account_number, offline = self._resolve_read_account()
         meters = self.store.list_meter_points(account_number)
         if fuel:
             fuel_enum = FuelType.ELECTRICITY if fuel.lower().startswith("elec") else FuelType.GAS
@@ -358,11 +441,16 @@ class ErnieService:
         intervals = []
         for meter in meters:
             intervals.extend(self.store.list_consumption(meter.meter_id, limit=limit))
+        if offline and not intervals:
+            raise AuthError("Octopus credentials are not configured and no cached data is available for this command.")
         return serialize(intervals)
 
     def current_tariffs(self) -> list[dict[str, Any]]:
         tariffs = self.store.list_tariffs()
         if not tariffs:
+            _, offline = self._resolve_read_account()
+            if offline:
+                raise AuthError("Octopus credentials are not configured and no cached data is available for this command.")
             tariffs = self.transport.get_tariffs(self._require_account_number())
             for t in tariffs:
                 self.store.upsert_tariff(t)
@@ -371,6 +459,9 @@ class ErnieService:
     def list_perks(self) -> list[dict[str, Any]]:
         perks = self.store.list_perks()
         if not perks:
+            _, offline = self._resolve_read_account()
+            if offline:
+                raise AuthError("Octopus credentials are not configured and no cached data is available for this command.")
             perks = self.transport.get_perks(self._require_account_number())
             for p in perks:
                 self.store.upsert_perk(p)
@@ -383,9 +474,11 @@ class ErnieService:
             return None
 
     def explain_summary(self) -> dict[str, Any]:
-        account_number = self._require_account_number()
+        account_number, offline = self._resolve_read_account()
         acct = self.store.get_account(account_number)
         if acct is None:
+            if offline:
+                raise AuthError("Octopus credentials are not configured and no cached data is available for this command.")
             raise NotFoundError(f"Account {account_number} not synced yet. Run 'erniectrl sync' first.")
         meters = self.store.list_meter_points(account_number)
         intervals = []
@@ -393,25 +486,35 @@ class ErnieService:
             intervals.extend(self.store.list_consumption(meter.meter_id, limit=336))
         tariffs = self.store.list_tariffs()
         bills = self.store.list_bills(account_number)
-        return self.explainer.explain_summary(
+        res = self.explainer.explain_summary(
             account=acct,
             intervals=intervals,
             tariffs=tariffs,
             bills=bills,
-            autopay=self._get_autopay_safe(),
+            autopay=None if offline else self._get_autopay_safe(),
         )
+        if offline:
+            res["cached_offline"] = True
+        return res
 
     def explain_balance(self) -> dict[str, Any]:
-        account_number = self._require_account_number()
+        account_number, offline = self._resolve_read_account()
         acct = self.store.get_account(account_number)
         if acct is None:
+            if offline:
+                raise AuthError("Octopus credentials are not configured and no cached data is available for this command.")
             raise NotFoundError(f"Account {account_number} not synced yet. Run 'erniectrl sync' first.")
-        return self.explainer.explain_balance(acct, autopay=self._get_autopay_safe())
+        res = self.explainer.explain_balance(acct, autopay=None if offline else self._get_autopay_safe())
+        if offline:
+            res["cached_offline"] = True
+        return res
 
     def explain_bill(self, bill_id: Optional[str] = None) -> dict[str, Any]:
-        account_number = self._require_account_number()
+        account_number, offline = self._resolve_read_account()
         bills = self.store.list_bills(account_number)
         if not bills:
+            if offline:
+                raise AuthError("Octopus credentials are not configured and no cached data is available for this command.")
             raise NotFoundError("No bills found. Run 'erniectrl sync' first.")
         if bill_id is None:
             target = bills[0]
@@ -420,21 +523,40 @@ class ErnieService:
             if not matches:
                 raise NotFoundError(f"Bill '{bill_id}' not found.")
             target = matches[0]
-        return self.explainer.explain_bill(target, tariffs=self.store.list_tariffs(), autopay=self._get_autopay_safe())
+        res = self.explainer.explain_bill(
+            target,
+            tariffs=self.store.list_tariffs(),
+            autopay=None if offline else self._get_autopay_safe(),
+        )
+        if offline:
+            res["cached_offline"] = True
+        return res
 
     def explain_usage(self, period: str = "week") -> dict[str, Any]:
         days_map = {"day": 1, "week": 7, "month": 30}
         days = days_map.get(period, 7)
-        account_number = self._require_account_number()
+        account_number, offline = self._resolve_read_account()
         meters = self.store.list_meter_points(account_number)
         intervals = []
         for meter in meters:
             intervals.extend(self.store.list_consumption(meter.meter_id, limit=days * 48))
-        return self.explainer.explain_usage(intervals, tariffs=self.store.list_tariffs())
+        if offline and not intervals:
+            raise AuthError("Octopus credentials are not configured and no cached data is available for this command.")
+        res = self.explainer.explain_usage(intervals, tariffs=self.store.list_tariffs())
+        if offline:
+            res["cached_offline"] = True
+        return res
 
     def explain_tariff(self) -> dict[str, Any]:
         tariffs = self.store.list_tariffs()
-        return self.explainer.explain_tariff(tariffs)
+        mode = (self.config.transport or "auto").lower()
+        offline = mode != "mock" and not self.config.has_credentials
+        if offline and not tariffs:
+            self._require_account_number()
+        res = self.explainer.explain_tariff(tariffs)
+        if offline:
+            res["cached_offline"] = True
+        return res
 
     def opt_in_perk(self, session_id: str) -> dict[str, Any]:
         payload = {"perk_id": session_id, "session_id": session_id, "account_number": self._require_account_number()}
@@ -519,13 +641,21 @@ class ErnieService:
         )
 
     def briefing_weekly(self) -> dict[str, Any]:
-        return self.briefing.weekly_digest(
-            self._require_account_number(),
-            autopay=self._get_autopay_safe(),
+        account_number, offline = self._resolve_read_account()
+        res = self.briefing.weekly_digest(
+            account_number,
+            autopay=None if offline else self._get_autopay_safe(),
         )
+        if offline:
+            res["cached_offline"] = True
+        return res
 
     def briefing_watch(self) -> dict[str, Any]:
-        return self.briefing.watch_alerts(self._require_account_number())
+        account_number, offline = self._resolve_read_account()
+        res = self.briefing.watch_alerts(account_number)
+        if offline:
+            res["cached_offline"] = True
+        return res
 
     def list_audit(self, limit: int = 20) -> list[dict[str, Any]]:
         return serialize(self.store.list_audit_log(limit=limit))

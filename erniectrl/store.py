@@ -167,6 +167,19 @@ class SQLiteStore:
             updated_at=row["updated_at"],
         )
 
+    def get_latest_account_number(self) -> Optional[str]:
+        row = self.conn.execute(
+            "SELECT account_number FROM account_snapshot ORDER BY updated_at DESC LIMIT 1"
+        ).fetchone()
+        if row is not None:
+            return str(row["account_number"])
+        row = self.conn.execute(
+            "SELECT account_number FROM bills ORDER BY issued_at DESC LIMIT 1"
+        ).fetchone()
+        if row is not None:
+            return str(row["account_number"])
+        return None
+
     def upsert_meter_point(self, meter: MeterPoint) -> None:
         self.conn.execute(
             """

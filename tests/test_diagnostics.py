@@ -241,6 +241,48 @@ class TestRunDoctor(unittest.TestCase):
         self.assertIn("last_error", res)
         self.assertIsNone(res["last_error"])
 
+    def test_auth_hints_context_aware(self) -> None:
+        # 1) Default auth hint (no profile)
+        cfg_default = ErnieConfig(data_dir=self.data_dir)
+        rep_default = build_diagnostic_report(
+            AuthError("auth failed"),
+            config=cfg_default,
+            argv=["erniectrl", "balance"],
+            elapsed_ms=5,
+        )
+        self.assertIn("erniectrl auth login", rep_default.hint)
+        self.assertIn("erniectrl auth configure --account <num> --api-key <key>", rep_default.hint)
+        self.assertIn("erniectrl doctor", rep_default.hint)
+        self.assertNotIn("erniectrl auth.", rep_default.hint)
+
+        # 2) Profile exists without config.json and not locked
+        profile_dir = self.data_dir / "chrome-profile"
+        profile_dir.mkdir(parents=True)
+        rep_recover = build_diagnostic_report(
+            AuthError("auth failed"),
+            config=cfg_default,
+            argv=["erniectrl", "balance"],
+            elapsed_ms=5,
+        )
+        self.assertIn("erniectrl auth recover", rep_recover.hint)
+        self.assertIn("erniectrl auth login", rep_recover.hint)
+        self.assertIn("erniectrl doctor", rep_recover.hint)
+        self.assertNotIn("erniectrl auth.", rep_recover.hint)
+
+        # 3) Profile exists and is locked
+        (profile_dir / "SingletonLock").write_text("", encoding="utf-8")
+        rep_locked = build_diagnostic_report(
+            AuthError("auth failed"),
+            config=cfg_default,
+            argv=["erniectrl", "balance"],
+            elapsed_ms=5,
+        )
+        self.assertIn("Close running Chrome instances locking the profile", rep_locked.hint)
+        self.assertIn("erniectrl auth recover", rep_locked.hint)
+        self.assertIn("erniectrl auth login", rep_locked.hint)
+        self.assertIn("erniectrl doctor", rep_locked.hint)
+        self.assertNotIn("erniectrl auth.", rep_locked.hint)
+
 
 if __name__ == "__main__":
     unittest.main()

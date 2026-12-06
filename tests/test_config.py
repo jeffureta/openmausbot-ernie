@@ -5,7 +5,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from erniectrl.config import ErnieConfig, load_config, save_config
+from erniectrl.config import ErnieConfig, load_config, resolve_default_data_dir, save_config
 
 
 class TestErnieConfig(unittest.TestCase):
@@ -174,6 +174,93 @@ class TestErnieConfig(unittest.TestCase):
             raw = json.loads(saved_path.read_text(encoding="utf-8"))
             self.assertEqual(raw["eta_threshold_seconds"], 7.5)
             self.assertEqual(raw["browser_timeout_ms"], 12000)
+
+    def test_resolve_default_data_dir_precedence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            env_dir = root / "env-data"
+            arg_dir = root / "arg-data"
+            cwd_dir = root / "cwd"
+            cwd_data = cwd_dir / "data"
+            pkg_root = root / "pkg"
+            pkg_data = pkg_root / "data"
+
+            cwd_data.mkdir(parents=True)
+            pkg_data.mkdir(parents=True)
+
+            # 1) ERNIE_DATA_DIR takes highest precedence
+            self.assertEqual(
+                resolve_default_data_dir(
+                    data_dir=arg_dir,
+                    env={"ERNIE_DATA_DIR": str(env_dir)},
+                    cwd=cwd_dir,
+                    package_root=pkg_root,
+                ),
+                env_dir,
+            )
+
+            # 2) Explicit data_dir takes precedence over cwd and package_root
+            self.assertEqual(
+                resolve_default_data_dir(
+                    data_dir=arg_dir,
+                    env={"ERNIE_DATA_DIR": ""},
+                    cwd=cwd_dir,
+                    package_root=pkg_root,
+                ),
+                arg_dir,
+            )
+
+            # 3) cwd/data with config.json or ernie.db takes precedence over package_root/data
+            (pkg_data / "config.json").write_text("{}", encoding="utf-8")
+            (cwd_data / "ernie.db").write_text("", encoding="utf-8")
+            self.assertEqual(
+                resolve_default_data_dir(
+                    env={},
+                    cwd=cwd_dir,
+                    package_root=pkg_root,
+                ),
+                cwd_data,
+            )
+
+            # 4) package_root/data when cwd/data has neither config.json nor ernie.db
+            (cwd_data / "ernie.db").unlink()
+            self.assertEqual(
+                resolve_default_data_dir(
+                    env={},
+                    cwd=cwd_dir,
+                    package_root=pkg_root,
+                ),
+                pkg_data,
+            )
+            # Also check ernie.db and chrome-profile in package_root/data
+            (pkg_data / "config.json").unlink()
+            (pkg_data / "ernie.db").write_text("", encoding="utf-8")
+            self.assertEqual(
+                resolve_default_data_dir(env={}, cwd=cwd_dir, package_root=pkg_root),
+                pkg_data,
+            )
+            (pkg_data / "ernie.db").unlink()
+            (pkg_data / "chrome-profile").mkdir()
+            self.assertEqual(
+                resolve_default_data_dir(env={}, cwd=cwd_dir, package_root=pkg_root),
+                pkg_data,
+            )
+
+            # 5) Fallback to cwd_data (or Path("./data") when cwd is None)
+            (pkg_data / "chrome-profile").rmdir()
+            self.assertEqual(
+                resolve_default_data_dir(env={}, cwd=cwd_dir, package_root=pkg_root),
+                cwd_data,
+            )
+            orig_cwd = Path.cwd()
+            try:
+                os.chdir(cwd_dir)
+                self.assertEqual(
+                    resolve_default_data_dir(env={}, cwd=None, package_root=pkg_root),
+                    Path("./data"),
+                )
+            finally:
+                os.chdir(orig_cwd)
 
 
 if __name__ == "__main__":
