@@ -187,6 +187,173 @@ class TestOctopusApiClient(unittest.TestCase):
         with self.assertRaises(AuthError):
             self.client.get_account("A-DEMO0001")
 
+    @patch("urllib.request.urlopen")
+    def test_authenticate_with_password_and_callback(self, mock_urlopen: MagicMock) -> None:
+        refreshed: list[str] = []
+        client = OctopusApiClient(on_token_refresh=refreshed.append, max_retries=1)
+        mock_urlopen.return_value = _make_http_response(
+            {
+                "data": {
+                    "obtainKrakenToken": {
+                        "token": "jwt.pw.token",
+                        "refreshToken": "rt.pw.token",
+                        "refreshExpiresIn": 604800,
+                    }
+                }
+            }
+        )
+        res = client.authenticate_with_password("demo@example.com", "secret-pw")
+        self.assertEqual(res, {"token": "jwt.pw.token", "refresh_token": "rt.pw.token"})
+        self.assertEqual(refreshed, ["rt.pw.token"])
+
+    @patch("urllib.request.urlopen")
+    def test_authenticate_with_password_error_raises_auth_error(self, mock_urlopen: MagicMock) -> None:
+        client = OctopusApiClient(max_retries=1)
+        mock_urlopen.return_value = _make_http_response(
+            {"errors": [{"message": "Invalid credentials"}]}
+        )
+        with self.assertRaises(AuthError):
+            client.authenticate_with_password("demo@example.com", "wrong-pw")
+
+    @patch("urllib.request.urlopen")
+    def test_refresh_token_flow_and_jwt_retry_on_expired(self, mock_urlopen: MagicMock) -> None:
+        refreshed: list[str] = []
+        client = OctopusApiClient(
+            refresh_token="rt.initial",
+            on_token_refresh=refreshed.append,
+            max_retries=1,
+        )
+        mock_urlopen.side_effect = [
+            _make_http_response(
+                {"data": {"obtainKrakenToken": {"token": "jwt.1", "refreshToken": "rt.2"}}}
+            ),
+            _make_http_response(
+                {"errors": [{"message": "KT-CT-1124: Invalid JWT: token expired"}]}
+            ),
+            _make_http_response(
+                {"data": {"obtainKrakenToken": {"token": "jwt.2", "refreshToken": "rt.3"}}}
+            ),
+            _make_http_response(
+                {"data": {"viewer": {"accounts": [{"number": "A-DEMO0001"}, {"number": "A-DEMO0002"}]}}}
+            ),
+        ]
+        accounts = client.discover_accounts()
+        self.assertEqual(accounts, ["A-DEMO0001", "A-DEMO0002"])
+        self.assertEqual(refreshed, ["rt.2", "rt.3"])
+
+    def test_missing_credentials_raises_auth_error(self) -> None:
+        client = OctopusApiClient(max_retries=1)
+        with self.assertRaises(AuthError):
+            client.discover_accounts()
+
+    @patch("urllib.request.urlopen")
+    def test_graphql_read_fallbacks_when_no_api_key(self, mock_urlopen: MagicMock) -> None:
+        client = OctopusApiClient(
+            email="demo@example.com",
+            password="secret",
+            account_number="A-DEMO0001",
+            max_retries=1,
+        )
+        mock_urlopen.side_effect = [
+            _make_http_response(
+                {"data": {"obtainKrakenToken": {"token": "jwt.demo", "refreshToken": "rt.demo"}}}
+            ),
+            _make_http_response(
+                {
+                    "data": {
+                        "account": {
+                            "number": "A-DEMO0001",
+                            "balance": -1250,
+                            "status": "ACTIVE",
+                            "properties": [
+                                {
+                                    "electricityMeterPoints": [
+                                        {
+                                            "mpan": "1200012345678",
+                                            "meters": [{"serialNumber": "E12345"}],
+                                            "agreements": [
+                                                {
+                                                    "tariff": {
+                                                        "tariffCode": "E-1R-VAR-22-11-01-A",
+                                                        "displayName": "Flexible Octopus",
+                                                    },
+                                                    "validFrom": "2025-01-01T00:00:00Z",
+                                                    "validTo": None,
+                                                }
+                                            ],
+                                        }
+                                    ],
+                                    "gasMeterPoints": [
+                                        {
+                                            "mprn": "9876543210",
+                                            "meters": [{"serialNumber": "G67890"}],
+                                            "agreements": [
+                                                {
+                                                    "tariff": {
+                                                        "tariffCode": "G-1R-VAR-22-11-01-A",
+                                                        "displayName": "Flexible Octopus Gas",
+                                                    },
+                                                    "validFrom": "2025-01-01T00:00:00Z",
+                                                    "validTo": None,
+                                                }
+                                            ],
+                                        }
+                                    ],
+                                }
+                            ],
+                        }
+                    }
+                }
+            ),
+            _make_http_response(
+                {
+                    "data": {
+                        "account": {
+                            "properties": [
+                                {
+                                    "electricityMeterPoints": [
+                                        {
+                                            "mpan": "1200012345678",
+                                            "meters": [
+                                                {
+                                                    "serialNumber": "E12345",
+                                                    "halfHourlyReadings": [
+                                                        {
+                                                            "startAt": "2026-12-06T00:00:00Z",
+                                                            "endAt": "2026-12-06T00:30:00Z",
+                                                            "value": 0.42,
+                                                        }
+                                                    ],
+                                                }
+                                            ],
+                                        }
+                                    ]
+                                }
+                            ]
+                        }
+                    }
+                }
+            ),
+        ]
+        account = client.get_account("A-DEMO0001")
+        self.assertEqual(account.account_number, "A-DEMO0001")
+        self.assertEqual(account.balance_pence, -1250)
+        self.assertEqual(account.status, "active")
+
+        meters = client.list_meter_points("A-DEMO0001")
+        self.assertEqual(len(meters), 2)
+        self.assertEqual(meters[0].meter_id, "1200012345678")
+        self.assertEqual(meters[1].meter_id, "9876543210")
+
+        tariffs = client.get_tariffs("A-DEMO0001")
+        self.assertEqual(len(tariffs), 2)
+        self.assertEqual(tariffs[0].display_name, "Flexible Octopus")
+
+        intervals = client.get_consumption("1200012345678", FuelType.ELECTRICITY, limit=10)
+        self.assertEqual(len(intervals), 1)
+        self.assertAlmostEqual(intervals[0].kwh, 0.42)
+        self.assertEqual(intervals[0].start_at, "2026-12-06T00:00:00Z")
+
 
 class TestPlaywrightFallbackDriver(unittest.TestCase):
     def test_missing_playwright_raises_actionable_transport_error(self) -> None:
