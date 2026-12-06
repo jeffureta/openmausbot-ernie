@@ -245,22 +245,25 @@ class PlaywrightFallbackDriver:
                         account_number = match.group(0)
 
                 if authenticated and not account_number:
-                    viewer_payload = page.evaluate(
-                        """async ([url, jwt]) => {
-                            const headers = {"Content-Type": "application/json"};
-                            if (jwt) headers["Authorization"] = `JWT ${jwt}`;
-                            const resp = await fetch(url, {
-                                method: "POST",
-                                credentials: "include",
-                                headers,
-                                body: JSON.stringify({
-                                    query: "query ViewerAccounts { viewer { accounts { number } } }"
-                                }),
-                            });
-                            return await resp.json();
-                        }""",
-                        [self.GRAPHQL_URL, jwt_token],
-                    )
+                    try:
+                        viewer_payload = page.evaluate(
+                            """async ([url, jwt]) => {
+                                const headers = {"Content-Type": "application/json"};
+                                if (jwt) headers["Authorization"] = `JWT ${jwt}`;
+                                const resp = await fetch(url, {
+                                    method: "POST",
+                                    credentials: "include",
+                                    headers,
+                                    body: JSON.stringify({
+                                        query: "query ViewerAccounts { viewer { accounts { number } } }"
+                                    }),
+                                });
+                                return await resp.json();
+                            }""",
+                            [self.GRAPHQL_URL, jwt_token],
+                        )
+                    except Exception:
+                        viewer_payload = None
                     if isinstance(viewer_payload, dict):
                         accounts = (
                             viewer_payload.get("data", {})
