@@ -368,6 +368,25 @@ class SQLiteStore:
         )
         self.conn.commit()
 
+    def replace_perks(self, perks: list[PerkOffer]) -> None:
+        with self.conn:
+            self.conn.execute("DELETE FROM perks")
+            for perk in perks:
+                self.conn.execute(
+                    """
+                    INSERT INTO perks (perk_id, title, description, is_claimed, expires_at)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (perk.perk_id, perk.title, perk.description, int(perk.is_claimed), perk.expires_at),
+                )
+
+    def mark_perk_claimed(self, perk_id: str) -> None:
+        self.conn.execute(
+            "UPDATE perks SET is_claimed = 1 WHERE perk_id = ?",
+            (perk_id,),
+        )
+        self.conn.commit()
+
     def list_perks(self) -> list[PerkOffer]:
         rows = self.conn.execute("SELECT * FROM perks ORDER BY perk_id").fetchall()
         return [

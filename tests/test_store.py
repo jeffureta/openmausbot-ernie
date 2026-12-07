@@ -201,6 +201,49 @@ class TestSQLiteStore(unittest.TestCase):
         self.assertTrue(auto_ts)
         self.assertEqual(self.store.get_sync_timestamp("consumption"), auto_ts)
 
+    def test_replace_perks_purges_stale_rows(self) -> None:
+        self.store.upsert_perk(
+            PerkOffer(
+                perk_id="saving-session-001",
+                title="Stale Mock Session",
+                description="Old mock",
+                is_claimed=False,
+            )
+        )
+        self.assertEqual(len(self.store.list_perks()), 1)
+
+        self.store.replace_perks(
+            [
+                PerkOffer(
+                    perk_id="SS-LIVE-01",
+                    title="Live Session",
+                    description="New live",
+                    is_claimed=False,
+                )
+            ]
+        )
+        perks = self.store.list_perks()
+        self.assertEqual([p.perk_id for p in perks], ["SS-LIVE-01"])
+
+        self.store.replace_perks([])
+        self.assertEqual(self.store.list_perks(), [])
+
+    def test_mark_perk_claimed_updates_flag(self) -> None:
+        self.store.replace_perks(
+            [
+                PerkOffer(
+                    perk_id="SS-LIVE-01",
+                    title="Live Session",
+                    description="New live",
+                    is_claimed=False,
+                )
+            ]
+        )
+        self.store.mark_perk_claimed("SS-LIVE-01")
+        perks = self.store.list_perks()
+        self.assertEqual(len(perks), 1)
+        self.assertTrue(perks[0].is_claimed)
+
 
 if __name__ == "__main__":
     unittest.main()

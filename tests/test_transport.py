@@ -17,9 +17,11 @@ from erniectrl.models import (
     FuelType,
     MeterPoint,
     MutationType,
+    NotFoundError,
     PerkOffer,
     TariffAgreement,
     TransportError,
+    ValidationError,
 )
 from erniectrl.transport.api_client import OctopusApiClient
 from erniectrl.transport.base import MockOctopusTransport, OctopusTransport
@@ -150,30 +152,128 @@ class TestOctopusApiClient(unittest.TestCase):
                         "savingSessions": {
                             "events": [
                                 {
+                                    "id": "ss-done",
+                                    "code": "SS-DONE",
+                                    "startAt": "2026-12-01T17:00:00Z",
+                                    "endAt": "2026-12-01T18:00:00Z",
+                                    "status": "DONE",
+                                    "rewardPerKwhInOctoPoints": 1200,
+                                },
+                                {
                                     "id": "ss-1",
                                     "code": "SS-01",
                                     "startAt": "2026-12-06T17:00:00Z",
                                     "endAt": "2026-12-06T18:00:00Z",
+                                    "status": "UPCOMING",
                                     "rewardPerKwhInOctoPoints": 1800,
-                                }
-                            ]
+                                },
+                                {
+                                    "id": "ss-2",
+                                    "code": "SS-02",
+                                    "startAt": "2026-12-07T17:00:00Z",
+                                    "endAt": "2026-12-07T18:00:00Z",
+                                    "status": "UPCOMING",
+                                    "rewardPerKwhInOctoPoints": 2000,
+                                },
+                            ],
+                            "account": {
+                                "hasJoinedCampaign": True,
+                                "joinedEvents": [{"eventId": "ss-2"}],
+                            },
                         }
                     }
                 }
             ),
-            _make_http_response({"data": {"joinSavingSessionsEvent": {"possibleErrors": []}}}),
+            _make_http_response(
+                {
+                    "data": {
+                        "joinSavingSessionsEvent": {
+                            "joinedEventCodes": ["SS-01", "SS-02"],
+                            "joinedEvent": {
+                                "eventId": "ss-1",
+                                "startAt": "2026-12-06T17:00:00Z",
+                                "endAt": "2026-12-06T18:00:00Z",
+                                "eventStatus": "JOINED",
+                            },
+                        }
+                    }
+                }
+            ),
         ]
         perks = self.client.get_perks("A-DEMO0001")
-        self.assertEqual(len(perks), 1)
-        self.assertEqual(perks[0].perk_id, "ss-1")
+        self.assertEqual(len(perks), 2)
+        self.assertEqual(perks[0].perk_id, "SS-01")
+        self.assertFalse(perks[0].is_claimed)
+        self.assertEqual(perks[0].expires_at, "2026-12-06T18:00:00Z")
+        self.assertEqual(perks[1].perk_id, "SS-02")
+        self.assertTrue(perks[1].is_claimed)
 
         res = self.client.execute_mutation(
             MutationType.PERK_OPT_IN,
-            {"account_number": "A-DEMO0001", "perk_id": "ss-1"},
+            {"account_number": "A-DEMO0001", "perk_id": "SS-01"},
         )
         self.assertTrue(res["opted_in"])
+        self.assertEqual(res["perk_id"], "SS-01")
+        self.assertEqual(res["joined_event_codes"], ["SS-01", "SS-02"])
         # Token fetched once and cached for subsequent GraphQL calls
         self.assertEqual(mock_urlopen.call_count, 3)
+
+        # Verify backend GraphQL URL, bare Authorization header, and eventCode variable
+        perks_req = mock_urlopen.call_args_list[1].args[0]
+        self.assertEqual(perks_req.full_url, "https://api.backend.octopus.energy/v1/graphql/")
+        self.assertEqual(perks_req.headers.get("Authorization"), "jwt.demo.token")
+
+        opt_in_req = mock_urlopen.call_args_list[2].args[0]
+        self.assertEqual(opt_in_req.full_url, "https://api.backend.octopus.energy/v1/graphql/")
+        self.assertEqual(opt_in_req.headers.get("Authorization"), "jwt.demo.token")
+        opt_in_body = json.loads(opt_in_req.data.decode("utf-8"))
+        self.assertEqual(opt_in_body["variables"]["eventCode"], "SS-01")
+
+    @patch("urllib.request.urlopen")
+    def test_saving_session_opt_in_oe_1305_not_found(self, mock_urlopen: MagicMock) -> None:
+        mock_urlopen.side_effect = [
+            _make_http_response({"data": {"obtainKrakenToken": {"token": "jwt.demo.token"}}}),
+            _make_http_response(
+                {"errors": [{"message": "OE-1305: Saving session event not found"}]}
+            ),
+        ]
+        with self.assertRaises(NotFoundError):
+            self.client.execute_mutation(
+                MutationType.PERK_OPT_IN,
+                {"account_number": "A-DEMO0001", "perk_id": "SS-MISSING"},
+            )
+
+    @patch("urllib.request.urlopen")
+    def test_saving_session_opt_in_campaign_not_enrolled_raises_validation_error(
+        self, mock_urlopen: MagicMock
+    ) -> None:
+        mock_urlopen.side_effect = [
+            _make_http_response({"data": {"obtainKrakenToken": {"token": "jwt.demo.token"}}}),
+            _make_http_response(
+                {"errors": [{"message": "Account is not enrolled in saving sessions campaign"}]}
+            ),
+        ]
+        with self.assertRaises(ValidationError):
+            self.client.execute_mutation(
+                MutationType.PERK_OPT_IN,
+                {"account_number": "A-DEMO0001", "perk_id": "SS-01"},
+            )
+
+    @patch("urllib.request.urlopen")
+    def test_saving_session_opt_in_kt_gb_5117_already_joined_raises_validation_error(
+        self, mock_urlopen: MagicMock
+    ) -> None:
+        mock_urlopen.side_effect = [
+            _make_http_response({"data": {"obtainKrakenToken": {"token": "jwt.demo.token"}}}),
+            _make_http_response(
+                {"errors": [{"message": "KT-GB-5117: Account already joined this event"}]}
+            ),
+        ]
+        with self.assertRaises(ValidationError):
+            self.client.execute_mutation(
+                MutationType.PERK_OPT_IN,
+                {"account_number": "A-DEMO0001", "perk_id": "SS-01"},
+            )
 
     @patch("urllib.request.urlopen")
     def test_http_401_maps_to_auth_error(self, mock_urlopen: MagicMock) -> None:

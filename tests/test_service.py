@@ -6,7 +6,15 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from erniectrl.config import ErnieConfig
-from erniectrl.models import AccountSnapshot, AuthError, DraftStatus, FuelType, MutationType, NotFoundError
+from erniectrl.models import (
+    AccountSnapshot,
+    AuthError,
+    DraftStatus,
+    FuelType,
+    MutationType,
+    NotFoundError,
+    PerkOffer,
+)
 from erniectrl.service import ErnieService
 from erniectrl.transport import HybridOctopusTransport, MockOctopusTransport, OctopusApiClient
 
@@ -483,6 +491,54 @@ class TestErnieService(unittest.TestCase):
         self.assertNotIn("sk_live_DEMO", status_str)
         self.assertNotIn("1000000000001", status_str)
         self.assertNotIn("2000000001", status_str)
+
+    def test_sync_perks_purges_stale_mock_rows(self) -> None:
+        self.service.store.upsert_perk(
+            PerkOffer(
+                perk_id="saving-session-001",
+                title="Stale Mock Session",
+                description="Old mock",
+                is_claimed=False,
+            )
+        )
+        self.service.transport.get_perks = MagicMock(
+            return_value=[
+                PerkOffer(
+                    perk_id="SS-LIVE-01",
+                    title="Live Session",
+                    description="New live",
+                    is_claimed=False,
+                )
+            ]
+        )
+        self.service.sync(scope="perks")
+        perks = self.service.store.list_perks()
+        self.assertEqual([p.perk_id for p in perks], ["SS-LIVE-01"])
+
+    def test_opt_in_perk_marks_claimed_in_store(self) -> None:
+        self.service.store.replace_perks(
+            [
+                PerkOffer(
+                    perk_id="SS-LIVE-01",
+                    title="Live Session",
+                    description="New live",
+                    is_claimed=False,
+                )
+            ]
+        )
+        self.service.transport.execute_mutation = MagicMock(
+            return_value={
+                "status": "opted_in",
+                "opted_in": True,
+                "perk_id": "SS-LIVE-01",
+                "joined_event_codes": ["SS-LIVE-01"],
+            }
+        )
+        res = self.service.opt_in_perk("SS-LIVE-01")
+        self.assertEqual(res["status"], "opted_in")
+        perks = self.service.store.list_perks()
+        self.assertEqual(len(perks), 1)
+        self.assertTrue(perks[0].is_claimed)
 
 
 if __name__ == "__main__":

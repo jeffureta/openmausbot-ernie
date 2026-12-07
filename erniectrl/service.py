@@ -479,8 +479,7 @@ class ErnieService:
         if "perks" in scopes:
             _emit("perks")
             perks = self.transport.get_perks(account_number)
-            for perk in perks:
-                self.store.upsert_perk(perk)
+            self.store.replace_perks(perks)
             counts["perks"] = len(perks)
             self.store.set_sync_timestamp("perks")
 
@@ -615,8 +614,7 @@ class ErnieService:
             if offline:
                 raise AuthError("Octopus credentials are not configured and no cached data is available for this command.")
             perks = self.transport.get_perks(self._require_account_number())
-            for p in perks:
-                self.store.upsert_perk(p)
+            self.store.replace_perks(perks)
         return serialize(perks)
 
     def _get_autopay_safe(self) -> Optional[AutoPaySchedule]:
@@ -712,11 +710,14 @@ class ErnieService:
 
     def opt_in_perk(self, session_id: str) -> dict[str, Any]:
         payload = {"perk_id": session_id, "session_id": session_id, "account_number": self._require_account_number()}
-        return self.guardrails.execute_harmless_perk(
+        result = self.guardrails.execute_harmless_perk(
             MutationType.PERK_OPT_IN,
             payload,
             executor=lambda p: self.transport.execute_mutation(MutationType.PERK_OPT_IN, p),
         )
+        if result.get("opted_in") or result.get("status") == "opted_in":
+            self.store.mark_perk_claimed(session_id)
+        return result
 
     def wheel_spin(self) -> dict[str, Any]:
         payload = {"account_number": self._require_account_number()}

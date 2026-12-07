@@ -19,9 +19,11 @@ from erniectrl.models import (
     FuelType,
     MeterPoint,
     MutationType,
+    NotFoundError,
     PerkOffer,
     TariffAgreement,
     TransportError,
+    ValidationError,
 )
 from erniectrl.transport.redactor import PiiRedactor
 
@@ -31,6 +33,7 @@ class OctopusApiClient:
 
     REST_BASE = "https://api.octopus.energy/v1"
     GRAPHQL_URL = "https://api.octopus.energy/v1/graphql/"
+    BACKEND_GRAPHQL_URL = "https://api.backend.octopus.energy/v1/graphql/"
 
     def __init__(
         self,
@@ -48,6 +51,7 @@ class OctopusApiClient:
         electricity_serial: str = "",
         gas_mprn: str = "",
         gas_serial: str = "",
+        backend_graphql_url: str = "",
     ) -> None:
         self._api_key = api_key
         self._account_number = account_number
@@ -60,6 +64,7 @@ class OctopusApiClient:
         self._graphql_executor = graphql_executor
         self._rest_base = (api_base_url or self.REST_BASE).rstrip("/")
         self._graphql_url = f"{self._rest_base}/graphql/"
+        self._backend_graphql_url = backend_graphql_url or self.BACKEND_GRAPHQL_URL
         self._electricity_mpan = electricity_mpan
         self._electricity_serial = electricity_serial
         self._gas_mprn = gas_mprn
@@ -225,16 +230,24 @@ class OctopusApiClient:
         text = json.dumps(errors).lower()
         return any(marker in text for marker in ("kt-ct-1124", "expired", "invalid jwt"))
 
-    def _graphql(self, query: str, variables: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+    def _graphql(
+        self,
+        query: str,
+        variables: Optional[dict[str, Any]] = None,
+        *,
+        url: Optional[str] = None,
+        auth_scheme: str = "JWT ",
+    ) -> dict[str, Any]:
         if self._graphql_executor is not None:
             return self._graphql_executor(query, variables or {})
+        target_url = url or self._graphql_url
         for attempt in range(2):
             token = self._get_jwt_token()
             try:
                 payload = self._request_json(
-                    self._graphql_url,
+                    target_url,
                     method="POST",
-                    headers={"Authorization": f"JWT {token}"},
+                    headers={"Authorization": f"{auth_scheme}{token}"},
                     body={"query": query, "variables": variables or {}},
                 )
             except AuthError:
@@ -249,6 +262,18 @@ class OctopusApiClient:
                 raise TransportError(f"Kraken GraphQL error: {payload['errors']}")
             return payload.get("data", {})
         raise TransportError("Kraken GraphQL request failed after JWT refresh.")
+
+    def _backend_graphql(
+        self,
+        query: str,
+        variables: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        return self._graphql(
+            query,
+            variables,
+            url=self._backend_graphql_url,
+            auth_scheme="",
+        )
 
     def discover_accounts(self) -> list[str]:
         """Discover account numbers associated with the authenticated viewer."""
@@ -593,26 +618,59 @@ class OctopusApiClient:
     def get_perks(self, account_number: str) -> list[PerkOffer]:
         query = (
             "query SavingSessions($accountNumber: String!) { "
-            "savingSessions(accountNumber: $accountNumber) { "
-            "events { id code startAt endAt rewardPerKwhInOctoPoints } } }"
+            "savingSessions { "
+            "events { id code startAt endAt status rewardPerKwhInOctoPoints } "
+            "account(accountNumber: $accountNumber) { "
+            "hasJoinedCampaign joinedEvents { eventId } } } }"
         )
         try:
-            data = self._graphql(query, {"accountNumber": account_number})
+            data = self._backend_graphql(query, {"accountNumber": account_number})
         except TransportError as exc:
             if "savingSessions" in str(exc):
                 return []
             raise
-        events = data.get("savingSessions", {}).get("events", [])
-        return [
-            PerkOffer(
-                perk_id=str(ev.get("id", "")),
-                title=f"Saving Session {ev.get('code', '')}".strip(),
-                description=f"{ev.get('rewardPerKwhInOctoPoints', 0)} Octopoints/kWh",
-                is_claimed=False,
-                expires_at=str(ev.get("startAt", "")),
+        ss = data.get("savingSessions", {}) or {}
+        events = ss.get("events", []) or []
+        account = ss.get("account", {}) or {}
+        joined_ids = {
+            str(je.get("eventId", ""))
+            for je in (account.get("joinedEvents", []) or [])
+            if isinstance(je, dict) and je.get("eventId") is not None
+        }
+        perks: list[PerkOffer] = []
+        for ev in events:
+            if not isinstance(ev, dict):
+                continue
+            if str(ev.get("status", "")).upper() == "DONE":
+                continue
+            event_id = str(ev.get("id", ""))
+            code = str(ev.get("code") or event_id)
+            perks.append(
+                PerkOffer(
+                    perk_id=code,
+                    title=f"Saving Session {code}".strip(),
+                    description=f"{ev.get('rewardPerKwhInOctoPoints', 0)} Octopoints/kWh",
+                    is_claimed=event_id in joined_ids,
+                    expires_at=str(ev.get("endAt") or ev.get("startAt") or ""),
+                )
             )
-            for ev in events
-        ]
+        return perks
+
+    @staticmethod
+    def _raise_saving_session_error(errors: Any, event_code: str) -> None:
+        raw = PiiRedactor().redact(str(errors))
+        lower = raw.lower()
+        if "oe-1305" in lower or "not found" in lower:
+            raise NotFoundError(f"Saving session '{event_code}' not found: {raw}")
+        if "campaign" in lower or "not enrolled" in lower or "not joined" in lower:
+            raise ValidationError(
+                f"Account is not enrolled in the Saving Sessions campaign: {raw}"
+            )
+        if "kt-gb-5117" in lower or "already" in lower or "ineligible" in lower:
+            raise ValidationError(
+                f"Cannot opt in to Saving Session '{event_code}': {raw}"
+            )
+        raise ValidationError(f"Saving Session opt-in failed for '{event_code}': {raw}")
 
     def execute_mutation(
         self,
@@ -627,20 +685,28 @@ class OctopusApiClient:
             data = self._graphql(query, {"input": payload})
             return {"status": "submitted", "data": data}
         if mutation_type == MutationType.PERK_OPT_IN:
+            event_code = str(payload.get("perk_id", ""))
             query = (
-                "mutation JoinSavingSession($accountNumber: String!, $eventId: ID!) { "
-                "joinSavingSessionsEvent(input: {accountNumber: $accountNumber, eventId: $eventId}) { "
-                "possibleErrors { message } } }"
+                "mutation JoinSavingSession($accountNumber: String!, $eventCode: String!) { "
+                "joinSavingSessionsEvent(input: {accountNumber: $accountNumber, eventCode: $eventCode}) { "
+                "joinedEventCodes joinedEvent { eventId startAt endAt eventStatus } } }"
             )
-            data = self._graphql(
-                query,
-                {
-                    "accountNumber": payload.get("account_number", self._account_number),
-                    "eventId": payload.get("perk_id", ""),
-                },
-            )
-            errors = data.get("joinSavingSessionsEvent", {}).get("possibleErrors", [])
-            if errors:
-                raise TransportError(f"Saving Session opt-in failed: {errors}")
-            return {"status": "opted_in", "opted_in": True, "perk_id": payload.get("perk_id", "")}
+            try:
+                data = self._backend_graphql(
+                    query,
+                    {
+                        "accountNumber": payload.get("account_number", self._account_number),
+                        "eventCode": event_code,
+                    },
+                )
+            except TransportError as exc:
+                self._raise_saving_session_error(str(exc), event_code)
+            joined = data.get("joinSavingSessionsEvent", {}) or {}
+            joined_codes = [str(c) for c in (joined.get("joinedEventCodes", []) or [])]
+            return {
+                "status": "opted_in",
+                "opted_in": True,
+                "perk_id": event_code,
+                "joined_event_codes": joined_codes,
+            }
         raise TransportError(f"Mutation {mutation_type.value} is not supported via API.")
