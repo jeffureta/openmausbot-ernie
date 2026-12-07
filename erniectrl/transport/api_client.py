@@ -544,7 +544,10 @@ class OctopusApiClient:
         query = (
             "query Bills($accountNumber: String!) { "
             "account(accountNumber: $accountNumber) { "
-            "bills(first: 12) { edges { node { id issuedDate fromDate toDate totalCharges } } } } }"
+            "bills(first: 12) { edges { node { id issuedDate fromDate toDate "
+            "... on StatementType { totalCharges { grossTotal } } "
+            "... on InvoiceType { totalCharges { grossTotal } } "
+            "} } } } }"
         )
         data = self._graphql(query, {"accountNumber": account_number})
         edges = (
@@ -555,13 +558,18 @@ class OctopusApiClient:
         bills: list[BillStatement] = []
         for edge in edges:
             node = edge.get("node", {})
+            raw_charges = node.get("totalCharges", 0)
+            if isinstance(raw_charges, dict):
+                amount_pence = int(raw_charges.get("grossTotal") or 0)
+            else:
+                amount_pence = int(raw_charges or 0)
             bills.append(
                 BillStatement(
                     statement_id=str(node.get("id", "")),
                     account_number=account_number,
                     period_start=str(node.get("fromDate", "")),
                     period_end=str(node.get("toDate", "")),
-                    amount_pence=int(node.get("totalCharges", 0)),
+                    amount_pence=amount_pence,
                     issued_at=str(node.get("issuedDate", "")),
                 )
             )
@@ -588,7 +596,12 @@ class OctopusApiClient:
             "savingSessions(accountNumber: $accountNumber) { "
             "events { id code startAt endAt rewardPerKwhInOctoPoints } } }"
         )
-        data = self._graphql(query, {"accountNumber": account_number})
+        try:
+            data = self._graphql(query, {"accountNumber": account_number})
+        except TransportError as exc:
+            if "savingSessions" in str(exc):
+                return []
+            raise
         events = data.get("savingSessions", {}).get("events", [])
         return [
             PerkOffer(
