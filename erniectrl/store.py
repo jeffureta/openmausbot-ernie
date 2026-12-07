@@ -564,3 +564,15 @@ class SQLiteStore:
             (alert_key,),
         ).fetchone()
         return json.loads(row["state_json"]) if row is not None else None
+
+    def set_sync_timestamp(self, scope: str, synced_at: Optional[str] = None) -> str:
+        ts = synced_at or _utc_now()
+        self.set_alert_state(f"sync_meta:{scope}", {"synced_at": ts})
+        return ts
+
+    def get_sync_timestamp(self, scope: str) -> Optional[str]:
+        state = self.get_alert_state(f"sync_meta:{scope}")
+        if state is None:
+            return None
+        val = state.get("synced_at")
+        return str(val) if val is not None else None

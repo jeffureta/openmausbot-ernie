@@ -140,6 +140,19 @@ class TestBuildDiagnosticReport(unittest.TestCase):
             self.assertEqual(rep.error_code, expected_code)
             self.assertEqual(rep.category, expected_cat)
 
+    def test_auth_hint_when_session_without_account(self) -> None:
+        cfg = ErnieConfig(data_dir=self.data_dir, refresh_token="rt_secret_123")
+        rep = build_diagnostic_report(
+            AuthError("account missing"),
+            config=cfg,
+            argv=["erniectrl", "sync"],
+            elapsed_ms=1,
+        )
+        self.assertEqual(
+            rep.hint,
+            "Session credentials exist without an account number. Run `erniectrl auth recover --account <[REDACTED_ACCOUNT]>` (or `erniectrl auth login`) and verify with `erniectrl doctor`.",
+        )
+
 
 class TestDiagnosticStore(unittest.TestCase):
     def setUp(self) -> None:

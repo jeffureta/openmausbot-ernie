@@ -23,6 +23,9 @@ from erniectrl.models import (
 class OctopusTransport(Protocol):
     """Protocol for Octopus Energy read and mutation transports."""
 
+    def discover_accounts(self) -> list[str]:
+        return [self._account.account_number]
+
     def get_account(self, account_number: str) -> AccountSnapshot: ...
 
     def list_meter_points(self, account_number: str) -> list[MeterPoint]: ...
@@ -170,6 +173,9 @@ class MockOctopusTransport:
     def _check_account(self, account_number: str) -> None:
         if account_number != self._account.account_number:
             raise NotFoundError(f"Unknown mock account: {account_number}")
+
+    def discover_accounts(self) -> list[str]:
+        return [self._account.account_number]
 
     def get_account(self, account_number: str) -> AccountSnapshot:
         self._check_account(account_number)

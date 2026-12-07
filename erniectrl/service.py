@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import uuid
 from dataclasses import asdict, is_dataclass
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -12,6 +12,7 @@ from erniectrl.config import ErnieConfig, load_config, save_config
 from erniectrl.diagnostics import run_doctor
 from erniectrl.eta import TimingStore, estimate_operation
 from erniectrl.explainer import PlainAmericanExplainer
+from erniectrl.graphing import UsageGraphEngine
 from erniectrl.guardrails import GuardrailsEngine
 from erniectrl.models import (
     ActionDraft,
@@ -67,6 +68,7 @@ class ErnieService:
         self.briefing = BriefingEngine(self.store, self.explainer)
         self._transport: Optional[OctopusTransport] = transport
         self._auto_recover_attempted: bool = False
+        self._auto_discover_attempted: bool = False
 
     @property
     def transport(self) -> OctopusTransport:
@@ -126,6 +128,27 @@ class ErnieService:
     def close(self) -> None:
         self.store.close()
 
+    def _try_auto_discover_account(self) -> Optional[str]:
+        mode = (self.config.transport or "auto").lower()
+        if (
+            self._auto_discover_attempted
+            or self.config.account_number
+            or not self.config.has_credentials
+            or mode == "mock"
+        ):
+            return self.config.account_number or None
+        self._auto_discover_attempted = True
+        try:
+            accounts = self.transport.discover_accounts()
+            if accounts:
+                self.config.account_number = accounts[0]
+                save_config(self.config)
+                self.transport = self._build_transport(self.config)
+                return accounts[0]
+        except Exception:
+            return None
+        return None
+
     def _require_account_number(self) -> str:
         mode = (self.config.transport or "auto").lower()
         if mode != "mock":
@@ -134,13 +157,24 @@ class ErnieService:
             if not self.config.has_credentials:
                 raise AuthError("Octopus credentials (API key, refresh token, or email/password) are not configured.")
             if not self.config.account_number:
+                self._try_auto_discover_account()
+            if not self.config.account_number:
                 raise AuthError("Octopus account number is not configured. Run `erniectrl auth` or `erniectrl doctor`.")
             return self.config.account_number
         return self.config.account_number or "A-DEMO0001"
 
     def _resolve_read_account(self) -> tuple[str, bool]:
         mode = (self.config.transport or "auto").lower()
-        if mode == "mock" or self.config.has_credentials:
+        if mode == "mock":
+            return (self._require_account_number(), False)
+        if self.config.has_credentials:
+            if not self.config.account_number:
+                self._try_auto_discover_account()
+            if self.config.account_number:
+                return (self.config.account_number, False)
+            cached_acct = self.store.get_latest_account_number()
+            if cached_acct:
+                return (cached_acct, True)
             return (self._require_account_number(), False)
         cached_acct = self.config.account_number or self.store.get_latest_account_number()
         if cached_acct:
@@ -158,6 +192,8 @@ class ErnieService:
         self.config.transport = transport.strip().lower()
         path = save_config(self.config)
         self.transport = self._build_transport(self.config)
+        if not self.config.account_number and (self.config.refresh_token or self.config.api_key):
+            self._try_auto_discover_account()
         return {
             "account_number": self.config.account_number,
             "transport": self.config.transport,
@@ -187,6 +223,8 @@ class ErnieService:
         self.config.transport = transport.strip().lower()
         path = save_config(self.config)
         self.transport = self._build_transport(self.config)
+        if not self.config.account_number and (self.config.refresh_token or self.config.api_key):
+            self._try_auto_discover_account()
         return {
             "account_number": acct,
             "email": self.config.email,
@@ -250,6 +288,8 @@ class ErnieService:
         self.config.transport = transport.strip().lower()
         path = save_config(self.config)
         self.transport = self._build_transport(self.config)
+        if not self.config.account_number and (self.config.refresh_token or self.config.api_key):
+            self._try_auto_discover_account()
         return {
             "account_number": self.config.account_number,
             "transport": self.config.transport,
@@ -295,6 +335,8 @@ class ErnieService:
         self.config.transport = (transport or self.config.transport or "auto").strip().lower()
         path = save_config(self.config)
         self.transport = self._build_transport(self.config)
+        if not self.config.account_number and (self.config.refresh_token or self.config.api_key):
+            self._try_auto_discover_account()
         return {
             "account_number": self.config.account_number,
             "transport": self.config.transport,
@@ -373,6 +415,8 @@ class ErnieService:
             for meter in meters:
                 self.store.upsert_meter_point(meter)
             counts["meters"] = len(meters)
+            if "account" in scopes:
+                self.store.set_sync_timestamp("account")
 
         if "usage" in scopes:
             _emit("usage")
@@ -383,6 +427,7 @@ class ErnieService:
                 intervals = self.transport.get_consumption(meter.meter_id, meter.fuel_type, limit=limit)
                 total_intervals += self.store.insert_consumption(intervals)
             counts["consumption_intervals"] = total_intervals
+            self.store.set_sync_timestamp("usage")
 
         if "tariffs" in scopes:
             _emit("tariffs")
@@ -390,6 +435,7 @@ class ErnieService:
             for tariff in tariffs:
                 self.store.upsert_tariff(tariff)
             counts["tariffs"] = len(tariffs)
+            self.store.set_sync_timestamp("tariffs")
 
         if "bills" in scopes:
             _emit("bills")
@@ -397,6 +443,7 @@ class ErnieService:
             for bill in bills:
                 self.store.upsert_bill(bill)
             counts["bills"] = len(bills)
+            self.store.set_sync_timestamp("bills")
 
         if "perks" in scopes:
             _emit("perks")
@@ -404,6 +451,7 @@ class ErnieService:
             for perk in perks:
                 self.store.upsert_perk(perk)
             counts["perks"] = len(perks)
+            self.store.set_sync_timestamp("perks")
 
         return counts
 
@@ -444,6 +492,79 @@ class ErnieService:
         if offline and not intervals:
             raise AuthError("Octopus credentials are not configured and no cached data is available for this command.")
         return serialize(intervals)
+
+    def usage_graph(
+        self,
+        period: str = "week",
+        fuel: str = "all",
+        granularity: str = "auto",
+        refresh: bool = False,
+        out_dir: Optional[str | Path] = None,
+        stale_after_hours: float = 6.0,
+    ) -> dict[str, Any]:
+        period_days_map = {"day": 1, "week": 7, "month": 30}
+        if period not in period_days_map:
+            raise ValidationError(f"Invalid period '{period}'. Must be one of: day, week, month.")
+        days = period_days_map[period]
+
+        account_number, offline = self._resolve_read_account()
+
+        def _load_intervals() -> list[Any]:
+            meters = self.store.list_meter_points(account_number)
+            loaded = []
+            for meter in meters:
+                loaded.extend(self.store.list_consumption(meter.meter_id, limit=days * 48))
+            return loaded
+
+        intervals = _load_intervals()
+        last_synced = self.store.get_sync_timestamp("usage")
+
+        is_stale = refresh or not intervals or last_synced is None
+        if not is_stale and last_synced is not None:
+            try:
+                parsed_last = datetime.fromisoformat(last_synced.replace("Z", "+00:00"))
+                if parsed_last.tzinfo is None:
+                    parsed_last = parsed_last.replace(tzinfo=timezone.utc)
+                now_utc = datetime.now(timezone.utc)
+                if (now_utc - parsed_last) > timedelta(hours=stale_after_hours):
+                    is_stale = True
+            except ValueError:
+                is_stale = True
+
+        sync_warning: Optional[str] = None
+        if is_stale and not offline:
+            try:
+                self.sync(scope="usage", days=days)
+                if not self.store.list_tariffs():
+                    self.sync(scope="tariffs", days=days)
+                freshness_status = "refreshed"
+                intervals = _load_intervals()
+                last_synced = self.store.get_sync_timestamp("usage")
+            except Exception as exc:
+                if intervals:
+                    freshness_status = "stale_cached"
+                    sync_warning = str(exc)
+                else:
+                    raise
+        else:
+            freshness_status = "cached_offline" if offline else "fresh"
+
+        target_dir = Path(out_dir) if out_dir is not None else self.config.data_dir / "charts"
+        tariffs = self.store.list_tariffs()
+        result = UsageGraphEngine().generate(
+            account_number=account_number,
+            intervals=intervals,
+            period=period,
+            granularity=granularity,
+            fuel=fuel,
+            tariffs=tariffs,
+            out_dir=target_dir,
+            last_synced_at=last_synced,
+            freshness_status=freshness_status,
+            cached_offline=offline,
+            sync_warning=sync_warning,
+        )
+        return serialize(result)
 
     def current_tariffs(self) -> list[dict[str, Any]]:
         tariffs = self.store.list_tariffs()

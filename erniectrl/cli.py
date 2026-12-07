@@ -115,6 +115,12 @@ def _build_parser() -> argparse.ArgumentParser:
     usage_list = usage_sub.add_parser("list", help="List usage intervals")
     usage_list.add_argument("--fuel", choices=["elec", "gas"], default=None)
     usage_list.add_argument("--days", type=int, default=7)
+    usage_graph = usage_sub.add_parser("graph", help="Generate usage graph (ASCII, SVG, HTML)")
+    usage_graph.add_argument("--period", choices=["day", "week", "month"], default="week")
+    usage_graph.add_argument("--fuel", choices=["all", "elec", "gas"], default="all")
+    usage_graph.add_argument("--granularity", choices=["auto", "half-hour", "hour", "day"], default="auto")
+    usage_graph.add_argument("--refresh", action="store_true")
+    usage_graph.add_argument("--out", default=None)
 
     # tariffs
     tar_p = sub.add_parser("tariffs", help="Tariff commands")
@@ -276,6 +282,14 @@ def _dispatch(args: argparse.Namespace, service: ErnieService) -> Any:
             return service.list_bills()
         return service.explain_bill(args.bill_id)
     if cmd == "usage":
+        if args.usage_cmd == "graph":
+            return service.usage_graph(
+                period=args.period,
+                fuel=args.fuel,
+                granularity=args.granularity,
+                refresh=args.refresh,
+                out_dir=args.out,
+            )
         return service.list_usage(fuel=args.fuel, days=args.days)
     if cmd == "tariffs":
         return service.current_tariffs()

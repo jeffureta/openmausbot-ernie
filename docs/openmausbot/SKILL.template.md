@@ -14,6 +14,7 @@ Use `python3 -m erniectrl.cli --json ...` for all operations:
 1. **Sync & Explain** (read-only commands fall back to cached SQLite data with `cached_offline: true` when unauthenticated):
    - `sync --scope all --days 30`
    - `explain summary` / `explain balance` / `explain bill` / `explain usage --period week` / `explain tariff`
+   - `usage graph --period <day|week|month> --fuel <all|elec|gas>` (display `ascii_chart`, summarize `insights.plain_summary`, and share `html_path`)
 2. **Briefings**:
    - `briefing weekly`
    - `briefing watch`

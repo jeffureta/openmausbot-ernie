@@ -150,3 +150,50 @@ class AuditEntry:
     details: dict[str, Any] = field(default_factory=dict)
     draft_id: Optional[str] = None
     created_at: str = ""
+
+
+@dataclass
+class UsageGraphBucket:
+    label: str
+    start_at: str
+    end_at: str
+    electricity_kwh: float
+    gas_kwh: float
+    total_kwh: float
+    estimated_cost_gbp: Optional[float] = None
+
+
+@dataclass
+class UsageGraphInsights:
+    total_kwh: float
+    electricity_kwh: float
+    gas_kwh: float
+    average_per_bucket_kwh: float
+    peak_label: str
+    peak_kwh: float
+    lowest_label: str
+    lowest_kwh: float
+    estimated_total_cost_gbp: Optional[float]
+    period_delta_pct: Optional[float]
+    spike_labels: list[str]
+    plain_summary: str
+
+
+@dataclass
+class UsageGraphResult:
+    account_number: str
+    period: str
+    granularity: str
+    fuel: str
+    buckets: list[UsageGraphBucket]
+    insights: UsageGraphInsights
+    ascii_chart: str
+    svg_path: str
+    html_path: str
+    last_synced_at: Optional[str]
+    freshness_status: str
+    cached_offline: bool = False
+    sync_warning: Optional[str] = None
+
+    draft_id: Optional[str] = None
+    created_at: str = ""

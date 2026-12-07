@@ -190,6 +190,12 @@ def build_diagnostic_report(
                 "Close running Chrome instances locking the profile, then run `erniectrl auth recover` "
                 "or `erniectrl auth login`, and verify with `erniectrl doctor`."
             )
+        elif (context["has_refresh_token"] or context["has_browser_session"]) and not context["account_configured"]:
+            raw_hint = (
+                "Session credentials exist without an account number. "
+                "Run `erniectrl auth recover --account <A-XXXXXXXX>` (or `erniectrl auth login`) "
+                "and verify with `erniectrl doctor`."
+            )
     hint = _REDACTOR.redact(raw_hint)
     copy_paste_report = _render_copy_paste_report(
         error_id=error_id,

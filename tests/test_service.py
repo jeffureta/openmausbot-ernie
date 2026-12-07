@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 from erniectrl.config import ErnieConfig
-from erniectrl.models import AuthError, DraftStatus, FuelType, MutationType, NotFoundError
+from erniectrl.models import AccountSnapshot, AuthError, DraftStatus, FuelType, MutationType, NotFoundError
 from erniectrl.service import ErnieService
 from erniectrl.transport import HybridOctopusTransport, MockOctopusTransport, OctopusApiClient
 
@@ -377,6 +377,56 @@ class TestErnieService(unittest.TestCase):
                     fn()
         finally:
             empty_svc.close()
+
+    def test_auto_discover_account_success_and_once(self) -> None:
+        cfg = ErnieConfig(transport="auto", api_key="sk_test_123", account_number="", data_dir=self.data_dir)
+        mock_transport = MagicMock()
+        mock_transport.discover_accounts.return_value = ["A-DEMO0001"]
+        svc = ErnieService(config=cfg, db_path=":memory:", transport=mock_transport)
+        try:
+            acct = svc._require_account_number()
+            self.assertEqual(acct, "A-DEMO0001")
+            self.assertEqual(svc.config.account_number, "A-DEMO0001")
+            mock_transport.discover_accounts.assert_called_once()
+        finally:
+            svc.close()
+
+    def test_resolve_read_account_falls_back_to_cached_when_discovery_empty(self) -> None:
+        cfg = ErnieConfig(transport="auto", api_key="sk_test_123", account_number="", data_dir=self.data_dir)
+        mock_transport = MagicMock()
+        mock_transport.discover_accounts.return_value = []
+        svc = ErnieService(config=cfg, db_path=":memory:", transport=mock_transport)
+        try:
+            svc.store.upsert_account(
+                AccountSnapshot(
+                    account_number="A-DEMO0002",
+                    balance_pence=500,
+                    status="active",
+                    holder_name="Cached",
+                    updated_at="2026-12-06T09:00:00Z",
+                )
+            )
+            acct, offline = svc._resolve_read_account()
+            self.assertEqual(acct, "A-DEMO0002")
+            self.assertTrue(offline)
+        finally:
+            svc.close()
+
+    def test_sync_records_sync_timestamps(self) -> None:
+        self.service.sync(scope="all", days=7)
+        for stage in ("account", "usage", "tariffs", "bills", "perks"):
+            self.assertIsNotNone(self.service.store.get_sync_timestamp(stage))
+
+    def test_usage_graph_stale_refresh_fallback_to_stale_cached(self) -> None:
+        from erniectrl.models import TransportError
+
+        self.service.sync(scope="all", days=7)
+        with patch.object(self.service, "sync", side_effect=TransportError("network down")):
+            res = self.service.usage_graph(period="week", refresh=True)
+        self.assertEqual(res["freshness_status"], "stale_cached")
+        self.assertEqual(res["sync_warning"], "network down")
+        self.assertTrue(Path(res["svg_path"]).exists())
+        self.assertTrue(Path(res["html_path"]).exists())
 
 
 if __name__ == "__main__":

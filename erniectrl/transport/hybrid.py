@@ -50,6 +50,9 @@ class HybridOctopusTransport:
                 return getattr(self._browser_api_client(), method_name)(*args, **kwargs)
         return getattr(self._browser_api_client(), method_name)(*args, **kwargs)
 
+    def discover_accounts(self) -> list[str]:
+        return self._call_api_or_browser("discover_accounts")
+
     def get_account(self, account_number: str) -> AccountSnapshot:
         return self._call_api_or_browser("get_account", account_number)
 

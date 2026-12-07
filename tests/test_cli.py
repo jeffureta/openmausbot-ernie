@@ -258,6 +258,19 @@ class TestCli(unittest.TestCase):
         self.assertTrue(res["data"]["cached_offline"])
         self.assertIn("headline", res["data"])
 
+    def test_usage_graph_cli_creates_svg_and_html(self) -> None:
+        code, _ = self._run_cli(["auth", "configure", "--transport", "mock", "--account", "A-DEMO0001", "--api-key", "mock-key"])
+        self.assertEqual(code, 0)
+        code, res = self._run_cli(["usage", "graph", "--period", "week"])
+        self.assertEqual(code, 0)
+        self.assertTrue(res["ok"])
+        data = res["data"]
+        for key in ("buckets", "insights", "ascii_chart", "svg_path", "html_path", "freshness_status"):
+            self.assertIn(key, data)
+        self.assertTrue(Path(data["svg_path"]).exists())
+        self.assertTrue(Path(data["html_path"]).exists())
+        self.assertEqual(Path(data["svg_path"]).parent, Path(self.data_dir) / "charts")
+
 
 if __name__ == "__main__":
     unittest.main()
