@@ -191,6 +191,16 @@ class TestSQLiteStore(unittest.TestCase):
         )
         self.assertEqual(self.store.get_latest_account_number(), "A-SNAP002")
 
+    def test_sync_timestamp_roundtrip(self) -> None:
+        self.assertIsNone(self.store.get_sync_timestamp("account"))
+        ts = self.store.set_sync_timestamp("account", "2026-12-07T10:00:00Z")
+        self.assertEqual(ts, "2026-12-07T10:00:00Z")
+        self.assertEqual(self.store.get_sync_timestamp("account"), "2026-12-07T10:00:00Z")
+
+        auto_ts = self.store.set_sync_timestamp("consumption")
+        self.assertTrue(auto_ts)
+        self.assertEqual(self.store.get_sync_timestamp("consumption"), auto_ts)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -13,6 +13,9 @@ python3 -m erniectrl.cli sync --scope all --days 30
 
 # 3. Get a plain American English summary
 python3 -m erniectrl.cli explain summary --json
+
+# 4. Generate a usage graph (ASCII, SVG, and HTML report)
+python3 -m erniectrl.cli usage graph --period week --fuel all --json
 ```
 
 ## Live Account Setup

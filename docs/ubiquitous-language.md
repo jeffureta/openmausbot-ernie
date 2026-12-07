@@ -27,3 +27,6 @@ This document defines the canonical domain entities and plain-English terminolog
 | in debit | amount owed |
 | unit rate | rate per kWh |
 | MPAN / MPRN | electricity / gas meter ID |
+| `UsageGraph` | `UsageGraphResult` containing aggregated buckets, insights, ASCII chart, and SVG/HTML report paths |
+| `UsageGraphBucket` | A single chronological time-bucketed energy usage slice (electricity kWh, gas kWh, total kWh, optional £ cost) |
+| `UsageGraphInsights` | Plain-English summary, totals, peak/low labels, period delta %, and spike detection for a `UsageGraph` |
