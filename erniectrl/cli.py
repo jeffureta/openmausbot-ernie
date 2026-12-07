@@ -47,6 +47,14 @@ def _emit(data: Any, as_json: bool) -> None:
         print(json.dumps(serialize(data), indent=2))
 
 
+def _prompt_password(hide_password: bool = False) -> str:
+    if hide_password:
+        return getpass.getpass("Octopus Energy password: ")
+    sys.stderr.write("Octopus Energy password (visible): ")
+    sys.stderr.flush()
+    return sys.stdin.readline().rstrip("\r\n")
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="erniectrl", description="Ernie — Octopus Energy UK assistant CLI")
     parser.add_argument("--data-dir", default=None, help="Override data directory")
@@ -67,6 +75,11 @@ def _build_parser() -> argparse.ArgumentParser:
     auth_login.add_argument("--account", default="")
     auth_login.add_argument("--transport", choices=["auto", "api", "mock"], default="auto")
     auth_login.add_argument("--password-stdin", action="store_true")
+    auth_login.add_argument(
+        "--hide-password",
+        action="store_true",
+        help="Hide password characters when prompting interactively (uses getpass)",
+    )
     auth_login.add_argument("--timeout", type=int, default=300)
     auth_login.add_argument("--channel", default=None)
     auth_sub.add_parser("status", help="Show auth status")
@@ -225,7 +238,9 @@ def _dispatch(args: argparse.Namespace, service: ErnieService) -> Any:
                 if args.password_stdin:
                     password = sys.stdin.read().strip()
                 else:
-                    password = os.environ.get("ERNIE_PASSWORD") or getpass.getpass("Octopus Energy password: ")
+                    password = os.environ.get("ERNIE_PASSWORD") or _prompt_password(
+                        hide_password=args.hide_password,
+                    )
                 if not password:
                     raise AuthError("Password is required for auth login.")
                 return service.login_with_password(
