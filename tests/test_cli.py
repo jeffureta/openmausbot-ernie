@@ -368,6 +368,28 @@ class TestCli(unittest.TestCase):
         self.assertTrue(Path(data["html_path"]).exists())
         self.assertEqual(Path(data["svg_path"]).parent, Path(self.data_dir) / "charts")
 
+    def test_auth_configure_with_api_base_url_and_meter_overrides(self) -> None:
+        code, res = self._run_cli([
+            "auth", "configure",
+            "--transport", "mock",
+            "--account", "A-DEMO0001",
+            "--api-key", "sk_live_DEMO",
+            "--api-base-url", "https://example.invalid/v1",
+            "--mpan", "1000000000001",
+            "--elec-serial", "E-SER-1",
+            "--mprn", "2000000001",
+            "--gas-serial", "G-SER-1",
+        ])
+        self.assertEqual(code, 0)
+        self.assertTrue(res["ok"])
+
+        code_s, status_res = self._run_cli(["auth", "status"])
+        self.assertEqual(code_s, 0)
+        status_data = status_res["data"]
+        self.assertEqual(status_data["api_base_url"], "https://example.invalid/v1")
+        self.assertTrue(status_data["has_electricity_meter_override"])
+        self.assertTrue(status_data["has_gas_meter_override"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -40,6 +40,11 @@ class HybridOctopusTransport:
         return OctopusApiClient(
             account_number=account_number or self._api._account_number,
             graphql_executor=self._browser.graphql,
+            api_base_url=self._api._rest_base,
+            electricity_mpan=self._api._electricity_mpan,
+            electricity_serial=self._api._electricity_serial,
+            gas_mprn=self._api._gas_mprn,
+            gas_serial=self._api._gas_serial,
         )
 
     def _call_api_or_browser(self, method_name: str, *args: Any, **kwargs: Any) -> Any:

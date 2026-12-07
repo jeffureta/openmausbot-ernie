@@ -23,6 +23,7 @@ from erniectrl.models import (
     TariffAgreement,
     TransportError,
 )
+from erniectrl.transport.redactor import PiiRedactor
 
 
 class OctopusApiClient:
@@ -42,6 +43,11 @@ class OctopusApiClient:
         timeout_seconds: float = 15.0,
         max_retries: int = 2,
         graphql_executor: Optional[Callable[[str, dict[str, Any]], dict[str, Any]]] = None,
+        api_base_url: str = "",
+        electricity_mpan: str = "",
+        electricity_serial: str = "",
+        gas_mprn: str = "",
+        gas_serial: str = "",
     ) -> None:
         self._api_key = api_key
         self._account_number = account_number
@@ -52,6 +58,12 @@ class OctopusApiClient:
         self._timeout = timeout_seconds
         self._max_retries = max(1, max_retries)
         self._graphql_executor = graphql_executor
+        self._rest_base = (api_base_url or self.REST_BASE).rstrip("/")
+        self._graphql_url = f"{self._rest_base}/graphql/"
+        self._electricity_mpan = electricity_mpan
+        self._electricity_serial = electricity_serial
+        self._gas_mprn = gas_mprn
+        self._gas_serial = gas_serial
         self._jwt_token: Optional[str] = None
         self._account_cache: dict[str, dict[str, Any]] = {}
         self._graphql_account_cache: dict[str, dict[str, Any]] = {}
@@ -89,13 +101,23 @@ class OctopusApiClient:
                     raw = resp.read().decode("utf-8")
                     return json.loads(raw) if raw else {}
             except urllib.error.HTTPError as exc:
-                if exc.code in (401, 403):
-                    raise AuthError(f"Octopus API authentication failed (HTTP {exc.code}).") from exc
                 if exc.code in (429, 500, 502, 503, 504) and attempt + 1 < self._max_retries:
                     time.sleep(0.2 * (attempt + 1))
                     last_err = exc
                     continue
-                raise TransportError(f"Octopus API HTTP {exc.code} for {url}") from exc
+                snippet = ""
+                try:
+                    raw_body = exc.read()
+                    if raw_body:
+                        decoded = raw_body.decode("utf-8", errors="replace")[:500]
+                        snippet = PiiRedactor().redact(decoded).strip()
+                except Exception:
+                    snippet = ""
+                if exc.code in (401, 403):
+                    detail = f" ({snippet})" if snippet else ""
+                    raise AuthError(f"Octopus API authentication failed (HTTP {exc.code}){detail}.") from exc
+                detail = f": {snippet}" if snippet else ""
+                raise TransportError(f"Octopus API HTTP {exc.code} for {url}{detail}") from exc
             except (urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
                 last_err = exc
                 if attempt + 1 < self._max_retries:
@@ -112,12 +134,19 @@ class OctopusApiClient:
             "obtainKrakenToken(input: $input) { token refreshToken refreshExpiresIn } }"
         )
         payload = self._request_json(
-            self.GRAPHQL_URL,
+            self._graphql_url,
             method="POST",
             body={"query": query, "variables": {"input": {"email": email, "password": password}}},
         )
         if payload.get("errors"):
-            raise AuthError(f"Octopus password authentication failed: {payload['errors']}")
+            err_text = str(payload["errors"])
+            hint = ""
+            if "captchaResponse" in err_text or "KT-CT-1161" in err_text:
+                hint = (
+                    " Octopus requires CAPTCHA for password login; "
+                    "use 'erniectrl auth configure --account <num> --api-key <key>' instead."
+                )
+            raise AuthError(f"Octopus password authentication failed: {payload['errors']}.{hint}")
         token_data = payload.get("data", {}).get("obtainKrakenToken") or {}
         token = str(token_data.get("token") or "")
         refresh_token = str(token_data.get("refreshToken") or "")
@@ -130,24 +159,55 @@ class OctopusApiClient:
             self._on_token_refresh(refresh_token)
         return {"token": token, "refresh_token": refresh_token}
 
+    def _obtain_jwt_with_api_key(self) -> str:
+        query = (
+            "mutation ObtainToken($apiKey: String!) { "
+            "obtainKrakenToken(input: {APIKey: $apiKey}) { token } }"
+        )
+        payload = self._request_json(
+            self._graphql_url,
+            method="POST",
+            body={"query": query, "variables": {"apiKey": self._api_key}},
+        )
+        token = (
+            payload.get("data", {})
+            .get("obtainKrakenToken", {})
+            .get("token")
+        )
+        if not token:
+            raise AuthError("Failed to obtain Kraken JWT token.")
+        self._jwt_token = str(token)
+        return self._jwt_token
+
     def _get_jwt_token(self) -> str:
         if self._jwt_token:
             return self._jwt_token
+        if self._api_key:
+            return self._obtain_jwt_with_api_key()
         if self._refresh_token:
             query = (
                 "mutation RefreshKrakenToken($refreshToken: String!) { "
                 "obtainKrakenToken(input: {refreshToken: $refreshToken}) { token refreshToken } }"
             )
-            payload = self._request_json(
-                self.GRAPHQL_URL,
-                method="POST",
-                body={"query": query, "variables": {"refreshToken": self._refresh_token}},
-            )
+            try:
+                payload = self._request_json(
+                    self._graphql_url,
+                    method="POST",
+                    body={"query": query, "variables": {"refreshToken": self._refresh_token}},
+                )
+            except (AuthError, TransportError) as exc:
+                if self._api_key:
+                    return self._obtain_jwt_with_api_key()
+                raise AuthError(f"Octopus refresh token failed: {exc}") from exc
             if payload.get("errors"):
+                if self._api_key:
+                    return self._obtain_jwt_with_api_key()
                 raise AuthError(f"Octopus refresh token failed: {payload['errors']}")
             token_data = payload.get("data", {}).get("obtainKrakenToken") or {}
             token = str(token_data.get("token") or "")
             if not token:
+                if self._api_key:
+                    return self._obtain_jwt_with_api_key()
                 raise AuthError("Failed to refresh Kraken JWT token.")
             self._jwt_token = token
             new_refresh = str(token_data.get("refreshToken") or "")
@@ -158,25 +218,6 @@ class OctopusApiClient:
             return self._jwt_token
         if self._email and self._password:
             return self.authenticate_with_password(self._email, self._password)["token"]
-        if self._api_key:
-            query = (
-                "mutation ObtainToken($apiKey: String!) { "
-                "obtainKrakenToken(input: {APIKey: $apiKey}) { token } }"
-            )
-            payload = self._request_json(
-                self.GRAPHQL_URL,
-                method="POST",
-                body={"query": query, "variables": {"apiKey": self._api_key}},
-            )
-            token = (
-                payload.get("data", {})
-                .get("obtainKrakenToken", {})
-                .get("token")
-            )
-            if not token:
-                raise AuthError("Failed to obtain Kraken JWT token.")
-            self._jwt_token = str(token)
-            return self._jwt_token
         raise AuthError("Octopus credentials (API key, refresh token, or email/password) are required.")
 
     @staticmethod
@@ -191,7 +232,7 @@ class OctopusApiClient:
             token = self._get_jwt_token()
             try:
                 payload = self._request_json(
-                    self.GRAPHQL_URL,
+                    self._graphql_url,
                     method="POST",
                     headers={"Authorization": f"JWT {token}"},
                     body={"query": query, "variables": variables or {}},
@@ -248,7 +289,7 @@ class OctopusApiClient:
         if not acct:
             raise AuthError("Octopus account number is required.")
         if acct not in self._account_cache:
-            url = f"{self.REST_BASE}/accounts/{urllib.parse.quote(acct)}/"
+            url = f"{self._rest_base}/accounts/{urllib.parse.quote(acct)}/"
             self._account_cache[acct] = self._request_json(
                 url, headers={"Authorization": self._basic_auth_header()}
             )
@@ -274,66 +315,97 @@ class OctopusApiClient:
         )
 
     def list_meter_points(self, account_number: str) -> list[MeterPoint]:
-        if not self._api_key:
-            raw = self._fetch_account_graphql(account_number)
-            meters: list[MeterPoint] = []
-            for prop in raw.get("properties", []):
-                for ep in prop.get("electricityMeterPoints", []):
-                    serial = ""
-                    if ep.get("meters"):
-                        serial = str(ep["meters"][0].get("serialNumber", ""))
-                    meters.append(
-                        MeterPoint(
-                            meter_id=str(ep.get("mpan", "")),
-                            fuel_type=FuelType.ELECTRICITY,
-                            serial_number=serial,
-                            is_smart=True,
-                            account_number=account_number,
-                        )
-                    )
-                for gp in prop.get("gasMeterPoints", []):
-                    serial = ""
-                    if gp.get("meters"):
-                        serial = str(gp["meters"][0].get("serialNumber", ""))
-                    meters.append(
-                        MeterPoint(
-                            meter_id=str(gp.get("mprn", "")),
-                            fuel_type=FuelType.GAS,
-                            serial_number=serial,
-                            is_smart=True,
-                            account_number=account_number,
-                        )
-                    )
-            return meters
-        raw = self._fetch_account_raw(account_number)
         meters: list[MeterPoint] = []
-        for prop in raw.get("properties", []):
-            for ep in prop.get("electricity_meter_points", []):
-                serial = ""
-                if ep.get("meters"):
-                    serial = str(ep["meters"][0].get("serial_number", ""))
-                meters.append(
-                    MeterPoint(
-                        meter_id=str(ep.get("mpan", "")),
-                        fuel_type=FuelType.ELECTRICITY,
-                        serial_number=serial,
-                        is_smart=True,
-                        account_number=account_number,
-                    )
+        try:
+            if not self._api_key:
+                raw = self._fetch_account_graphql(account_number)
+                for prop in raw.get("properties", []):
+                    for ep in prop.get("electricityMeterPoints", []):
+                        serial = ""
+                        if ep.get("meters"):
+                            serial = str(ep["meters"][0].get("serialNumber", ""))
+                        meters.append(
+                            MeterPoint(
+                                meter_id=str(ep.get("mpan", "")),
+                                fuel_type=FuelType.ELECTRICITY,
+                                serial_number=serial,
+                                is_smart=True,
+                                account_number=account_number,
+                            )
+                        )
+                    for gp in prop.get("gasMeterPoints", []):
+                        serial = ""
+                        if gp.get("meters"):
+                            serial = str(gp["meters"][0].get("serialNumber", ""))
+                        meters.append(
+                            MeterPoint(
+                                meter_id=str(gp.get("mprn", "")),
+                                fuel_type=FuelType.GAS,
+                                serial_number=serial,
+                                is_smart=True,
+                                account_number=account_number,
+                            )
+                        )
+            else:
+                raw = self._fetch_account_raw(account_number)
+                for prop in raw.get("properties", []):
+                    for ep in prop.get("electricity_meter_points", []):
+                        serial = ""
+                        if ep.get("meters"):
+                            serial = str(ep["meters"][0].get("serial_number", ""))
+                        meters.append(
+                            MeterPoint(
+                                meter_id=str(ep.get("mpan", "")),
+                                fuel_type=FuelType.ELECTRICITY,
+                                serial_number=serial,
+                                is_smart=True,
+                                account_number=account_number,
+                            )
+                        )
+                    for gp in prop.get("gas_meter_points", []):
+                        serial = ""
+                        if gp.get("meters"):
+                            serial = str(gp["meters"][0].get("serial_number", ""))
+                        meters.append(
+                            MeterPoint(
+                                meter_id=str(gp.get("mprn", "")),
+                                fuel_type=FuelType.GAS,
+                                serial_number=serial,
+                                is_smart=True,
+                                account_number=account_number,
+                            )
+                        )
+        except TransportError:
+            if not (self._electricity_mpan or self._gas_mprn):
+                raise
+
+        for m in meters:
+            if not m.serial_number:
+                if m.fuel_type == FuelType.ELECTRICITY and m.meter_id == self._electricity_mpan and self._electricity_serial:
+                    m.serial_number = self._electricity_serial
+                elif m.fuel_type == FuelType.GAS and m.meter_id == self._gas_mprn and self._gas_serial:
+                    m.serial_number = self._gas_serial
+
+        if self._electricity_mpan and not any(m.fuel_type == FuelType.ELECTRICITY for m in meters):
+            meters.append(
+                MeterPoint(
+                    meter_id=self._electricity_mpan,
+                    fuel_type=FuelType.ELECTRICITY,
+                    serial_number=self._electricity_serial,
+                    is_smart=True,
+                    account_number=account_number,
                 )
-            for gp in prop.get("gas_meter_points", []):
-                serial = ""
-                if gp.get("meters"):
-                    serial = str(gp["meters"][0].get("serial_number", ""))
-                meters.append(
-                    MeterPoint(
-                        meter_id=str(gp.get("mprn", "")),
-                        fuel_type=FuelType.GAS,
-                        serial_number=serial,
-                        is_smart=True,
-                        account_number=account_number,
-                    )
+            )
+        if self._gas_mprn and not any(m.fuel_type == FuelType.GAS for m in meters):
+            meters.append(
+                MeterPoint(
+                    meter_id=self._gas_mprn,
+                    fuel_type=FuelType.GAS,
+                    serial_number=self._gas_serial,
+                    is_smart=True,
+                    account_number=account_number,
                 )
+            )
         return meters
 
     def get_consumption(
@@ -346,13 +418,18 @@ class OctopusApiClient:
         if not self._api_key:
             return self._get_consumption_graphql(meter_id, fuel_type, limit=limit)
         fuel_path = "electricity-meter-points" if fuel_type == FuelType.ELECTRICITY else "gas-meter-points"
+        if not serial_number:
+            if meter_id == self._electricity_mpan and self._electricity_serial:
+                serial_number = self._electricity_serial
+            elif meter_id == self._gas_mprn and self._gas_serial:
+                serial_number = self._gas_serial
         if not serial_number and self._account_number:
             for m in self.list_meter_points(self._account_number):
                 if m.meter_id == meter_id:
                     serial_number = m.serial_number
                     break
         url = (
-            f"{self.REST_BASE}/{fuel_path}/{urllib.parse.quote(meter_id)}"
+            f"{self._rest_base}/{fuel_path}/{urllib.parse.quote(meter_id)}"
             f"/meters/{urllib.parse.quote(serial_number)}/consumption/?page_size={int(limit)}"
         )
         data = self._request_json(url, headers={"Authorization": self._basic_auth_header()})

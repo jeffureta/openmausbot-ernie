@@ -459,6 +459,125 @@ class TestHybridOctopusTransport(unittest.TestCase):
         self.assertEqual(res, {"status": "submitted", "data": {"submitMeterReading": {"ok": True}}})
         api.execute_mutation.assert_not_called()
 
+    def test_hybrid_browser_api_client_passes_through_config(self) -> None:
+        api = OctopusApiClient(
+            account_number="A-DEMO0001",
+            api_base_url="https://api.oeus-kraken.energy/v1/",
+            electricity_mpan="1200012345678",
+            electricity_serial="E12345",
+            gas_mprn="9876543210",
+            gas_serial="G67890",
+        )
+        browser = MagicMock()
+        hybrid = HybridOctopusTransport(api_client=api, browser_driver=browser)
+        client = hybrid._browser_api_client()
+        self.assertEqual(client._rest_base, "https://api.oeus-kraken.energy/v1")
+        self.assertEqual(client._graphql_url, "https://api.oeus-kraken.energy/v1/graphql/")
+        self.assertEqual(client._electricity_mpan, "1200012345678")
+        self.assertEqual(client._electricity_serial, "E12345")
+        self.assertEqual(client._gas_mprn, "9876543210")
+        self.assertEqual(client._gas_serial, "G67890")
+
+
+class TestOctopusApiClientEnhancements(unittest.TestCase):
+    @patch("urllib.request.urlopen")
+    def test_custom_api_base_url_used_for_rest_and_graphql(self, mock_urlopen: MagicMock) -> None:
+        mock_urlopen.return_value = _make_http_response({"data": {"obtainKrakenToken": {"token": "jwt-1"}}})
+        client = OctopusApiClient(
+            api_key="sk_live_TEST123",
+            account_number="A-DEMO0001",
+            api_base_url="https://api.oeus-kraken.energy/v1/",
+        )
+        self.assertEqual(client._rest_base, "https://api.oeus-kraken.energy/v1")
+        self.assertEqual(client._graphql_url, "https://api.oeus-kraken.energy/v1/graphql/")
+        token = client._get_jwt_token()
+        self.assertEqual(token, "jwt-1")
+        req = mock_urlopen.call_args[0][0]
+        self.assertEqual(req.full_url, "https://api.oeus-kraken.energy/v1/graphql/")
+
+    @patch("urllib.request.urlopen")
+    def test_request_json_includes_redacted_http_error_body(self, mock_urlopen: MagicMock) -> None:
+        import io
+        import urllib.error
+
+        body = io.BytesIO(b'{"error": "bad request for A-DEMO0001"}')
+        mock_urlopen.side_effect = urllib.error.HTTPError(
+            "https://api.octopus.energy/v1/graphql/",
+            400,
+            "Bad Request",
+            {},
+            body,
+        )
+        client = OctopusApiClient(api_key="sk_live_TEST123", max_retries=1)
+        with self.assertRaises(TransportError) as ctx:
+            client._request_json("https://api.octopus.energy/v1/graphql/", method="POST", body={"query": "{}"})
+        msg = str(ctx.exception)
+        self.assertIn("400", msg)
+        self.assertNotIn("A-DEMO0001", msg)
+        self.assertIn("bad request", msg)
+
+    @patch("urllib.request.urlopen")
+    def test_get_jwt_token_prioritizes_api_key_over_refresh_token(self, mock_urlopen: MagicMock) -> None:
+        mock_urlopen.return_value = _make_http_response({"data": {"obtainKrakenToken": {"token": "jwt-from-key"}}})
+        client = OctopusApiClient(api_key="sk_live_TEST123", refresh_token="refresh-tok")
+        token = client._get_jwt_token()
+        self.assertEqual(token, "jwt-from-key")
+        req = mock_urlopen.call_args[0][0]
+        sent = json.loads(req.data.decode("utf-8"))
+        self.assertIn("APIKey", sent["query"])
+
+    @patch("urllib.request.urlopen")
+    def test_authenticate_with_password_captcha_hint(self, mock_urlopen: MagicMock) -> None:
+        mock_urlopen.return_value = _make_http_response(
+            {"errors": [{"message": "CAPTCHA required", "extensions": {"code": "KT-CT-1161"}}]}
+        )
+        client = OctopusApiClient()
+        with self.assertRaises(AuthError) as ctx:
+            client.authenticate_with_password("demo@example.com", "secret")
+        self.assertIn("erniectrl auth configure --account <num> --api-key <key>", str(ctx.exception))
+
+    @patch("urllib.request.urlopen")
+    def test_list_meter_points_backfills_serial_and_appends_fallback(self, mock_urlopen: MagicMock) -> None:
+        mock_urlopen.return_value = _make_http_response(
+            {
+                "properties": [
+                    {
+                        "electricity_meter_points": [{"mpan": "1200012345678", "meters": []}],
+                        "gas_meter_points": [],
+                    }
+                ]
+            }
+        )
+        client = OctopusApiClient(
+            api_key="sk_live_TEST123",
+            account_number="A-DEMO0001",
+            electricity_mpan="1200012345678",
+            electricity_serial="E12345",
+            gas_mprn="9876543210",
+            gas_serial="G67890",
+        )
+        meters = client.list_meter_points("A-DEMO0001")
+        self.assertEqual(len(meters), 2)
+        self.assertEqual(meters[0].meter_id, "1200012345678")
+        self.assertEqual(meters[0].serial_number, "E12345")
+        self.assertEqual(meters[1].meter_id, "9876543210")
+        self.assertEqual(meters[1].fuel_type, FuelType.GAS)
+        self.assertEqual(meters[1].serial_number, "G67890")
+
+    @patch("urllib.request.urlopen")
+    def test_get_consumption_uses_configured_serial_before_listing(self, mock_urlopen: MagicMock) -> None:
+        mock_urlopen.return_value = _make_http_response({"results": []})
+        client = OctopusApiClient(
+            api_key="sk_live_TEST123",
+            account_number="A-DEMO0001",
+            electricity_mpan="1200012345678",
+            electricity_serial="E12345",
+        )
+        client.get_consumption("1200012345678", FuelType.ELECTRICITY, limit=10)
+        self.assertEqual(mock_urlopen.call_count, 1)
+        req = mock_urlopen.call_args[0][0]
+        self.assertIn("/meters/E12345/consumption/", req.full_url)
+
 
 if __name__ == "__main__":
     unittest.main()

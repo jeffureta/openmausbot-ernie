@@ -428,6 +428,62 @@ class TestErnieService(unittest.TestCase):
         self.assertTrue(Path(res["svg_path"]).exists())
         self.assertTrue(Path(res["html_path"]).exists())
 
+    def test_build_transport_passes_api_base_url_and_meter_overrides(self) -> None:
+        cfg = ErnieConfig(
+            api_key="sk_live_DEMO",
+            account_number="A-DEMO0001",
+            transport="api",
+            data_dir=self.data_dir,
+            api_base_url="https://example.invalid/v1",
+            electricity_mpan="1000000000001",
+            electricity_serial="E-SER-1",
+            gas_mprn="2000000001",
+            gas_serial="G-SER-1",
+        )
+        with patch("erniectrl.service.OctopusApiClient") as mock_client:
+            self.service._build_transport(cfg)
+            mock_client.assert_called_once_with(
+                api_key="sk_live_DEMO",
+                account_number="A-DEMO0001",
+                email="",
+                password="",
+                refresh_token="",
+                on_token_refresh=self.service._persist_refresh_token,
+                api_base_url="https://example.invalid/v1",
+                electricity_mpan="1000000000001",
+                electricity_serial="E-SER-1",
+                gas_mprn="2000000001",
+                gas_serial="G-SER-1",
+            )
+
+    def test_configure_auth_updates_overrides_and_clears_refresh_token(self) -> None:
+        self.service.config.refresh_token = "rt_stale"
+        self.service.configure_auth(
+            account_number="A-DEMO0001",
+            api_key="sk_live_DEMO",
+            transport="mock",
+            api_base_url="https://example.invalid/v1",
+            electricity_mpan="1000000000001",
+            electricity_serial="E-SER-1",
+            gas_mprn="2000000001",
+            gas_serial="G-SER-1",
+        )
+        self.assertEqual(self.service.config.refresh_token, "")
+        self.assertEqual(self.service.config.api_base_url, "https://example.invalid/v1")
+        self.assertEqual(self.service.config.electricity_mpan, "1000000000001")
+        self.assertEqual(self.service.config.electricity_serial, "E-SER-1")
+        self.assertEqual(self.service.config.gas_mprn, "2000000001")
+        self.assertEqual(self.service.config.gas_serial, "G-SER-1")
+
+        status = self.service.auth_status()
+        self.assertEqual(status["api_base_url"], "https://example.invalid/v1")
+        self.assertTrue(status["has_electricity_meter_override"])
+        self.assertTrue(status["has_gas_meter_override"])
+        status_str = repr(status)
+        self.assertNotIn("sk_live_DEMO", status_str)
+        self.assertNotIn("1000000000001", status_str)
+        self.assertNotIn("2000000001", status_str)
+
 
 if __name__ == "__main__":
     unittest.main()

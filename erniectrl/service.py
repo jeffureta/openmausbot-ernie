@@ -112,6 +112,11 @@ class ErnieService:
                 password=config.password,
                 refresh_token=config.refresh_token,
                 on_token_refresh=self._persist_refresh_token,
+                api_base_url=config.api_base_url,
+                electricity_mpan=config.electricity_mpan,
+                electricity_serial=config.electricity_serial,
+                gas_mprn=config.gas_mprn,
+                gas_serial=config.gas_serial,
             )
         # auto / hybrid
         api_client = OctopusApiClient(
@@ -121,6 +126,11 @@ class ErnieService:
             password=config.password,
             refresh_token=config.refresh_token,
             on_token_refresh=self._persist_refresh_token,
+            api_base_url=config.api_base_url,
+            electricity_mpan=config.electricity_mpan,
+            electricity_serial=config.electricity_serial,
+            gas_mprn=config.gas_mprn,
+            gas_serial=config.gas_serial,
         )
         browser_driver = self._build_browser_driver(config)
         return HybridOctopusTransport(api_client=api_client, browser_driver=browser_driver)
@@ -186,10 +196,28 @@ class ErnieService:
         account_number: str,
         api_key: str,
         transport: str = "auto",
+        *,
+        api_base_url: str = "",
+        electricity_mpan: str = "",
+        electricity_serial: str = "",
+        gas_mprn: str = "",
+        gas_serial: str = "",
     ) -> dict[str, Any]:
         self.config.account_number = account_number.strip()
         self.config.api_key = api_key.strip()
+        if self.config.api_key:
+            self.config.refresh_token = ""
         self.config.transport = transport.strip().lower()
+        if api_base_url.strip():
+            self.config.api_base_url = api_base_url.strip()
+        if electricity_mpan.strip():
+            self.config.electricity_mpan = electricity_mpan.strip()
+        if electricity_serial.strip():
+            self.config.electricity_serial = electricity_serial.strip()
+        if gas_mprn.strip():
+            self.config.gas_mprn = gas_mprn.strip()
+        if gas_serial.strip():
+            self.config.gas_serial = gas_serial.strip()
         path = save_config(self.config)
         self.transport = self._build_transport(self.config)
         if not self.config.account_number and (self.config.refresh_token or self.config.api_key):
@@ -253,6 +281,9 @@ class ErnieService:
             "data_dir": str(self.config.data_dir),
             "profile_dir": str(self.config.resolved_profile_dir),
             "profile_exists": self.config.resolved_profile_dir.exists(),
+            "api_base_url": self.config.api_base_url,
+            "has_electricity_meter_override": bool(self.config.electricity_mpan),
+            "has_gas_meter_override": bool(self.config.gas_mprn),
         }
 
     def auth_logout(self) -> dict[str, Any]:
