@@ -34,6 +34,9 @@ Alternatively, log in with your Octopus Energy UK email and password:
 python3 -m erniectrl.cli auth login --email user@example.com
 ```
 
+> [!WARNING]
+> **Visible Password Input:** Interactive password entry for `auth login --email` is **visible by default** so you can verify what you are typing and avoid accidentally submitting a blank or mistyped password. On shared screens or public terminals, pass `--hide-password` to mask input (or use `--password-stdin` / `ERNIE_PASSWORD`).
+
 Or, if you have an API key (`sk_live_...`) and account number (`A-XXXXXXXX`):
 
 ```bash

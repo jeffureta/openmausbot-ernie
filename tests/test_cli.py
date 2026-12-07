@@ -105,6 +105,103 @@ class TestCli(unittest.TestCase):
         self.assertIn("erniectrl doctor", res["hint"])
         self.assertIn("erniectrl auth", res["hint"])
 
+    def test_auth_login_prompts_visible_password_by_default(self) -> None:
+        env = {k: v for k, v in os.environ.items() if k != "ERNIE_PASSWORD"}
+        err_buf = io.StringIO()
+        with patch.dict(os.environ, env, clear=True):
+            with patch("erniectrl.service.ErnieService.login_with_password") as mock_login:
+                mock_login.return_value = {
+                    "account_number": "A-DEMO0001",
+                    "email": "user@example.com",
+                    "transport": "auto",
+                    "auth_method": "kraken_email",
+                    "config_path": "/tmp/config.json",
+                }
+                with patch("erniectrl.cli.getpass.getpass") as mock_getpass:
+                    with patch("sys.stdin", io.StringIO("my-visible-pw\n")), redirect_stderr(err_buf):
+                        code, res = self._run_cli([
+                            "auth", "login",
+                            "--email", "user@example.com",
+                        ])
+        self.assertEqual(code, 0)
+        self.assertTrue(res["ok"])
+        self.assertIn("Octopus Energy password (visible): ", err_buf.getvalue())
+        mock_getpass.assert_not_called()
+        mock_login.assert_called_once_with(
+            email="user@example.com",
+            password="my-visible-pw",
+            account_number="",
+            transport="auto",
+        )
+
+    def test_auth_login_hide_password_flag_uses_getpass(self) -> None:
+        env = {k: v for k, v in os.environ.items() if k != "ERNIE_PASSWORD"}
+        with patch.dict(os.environ, env, clear=True):
+            with patch("erniectrl.service.ErnieService.login_with_password") as mock_login:
+                mock_login.return_value = {
+                    "account_number": "A-DEMO0001",
+                    "email": "user@example.com",
+                    "transport": "auto",
+                    "auth_method": "kraken_email",
+                    "config_path": "/tmp/config.json",
+                }
+                with patch("erniectrl.cli.getpass.getpass", return_value="hidden-pw") as mock_getpass:
+                    code, res = self._run_cli([
+                        "auth", "login",
+                        "--email", "user@example.com",
+                        "--hide-password",
+                    ])
+        self.assertEqual(code, 0)
+        self.assertTrue(res["ok"])
+        mock_getpass.assert_called_once_with("Octopus Energy password: ")
+        mock_login.assert_called_once_with(
+            email="user@example.com",
+            password="hidden-pw",
+            account_number="",
+            transport="auto",
+        )
+
+    def test_auth_login_visible_empty_password_raises_auth_error(self) -> None:
+        env = {k: v for k, v in os.environ.items() if k != "ERNIE_PASSWORD"}
+        err_buf = io.StringIO()
+        with patch.dict(os.environ, env, clear=True):
+            with patch("sys.stdin", io.StringIO("\n")), redirect_stderr(err_buf):
+                code, res = self._run_cli([
+                    "auth", "login",
+                    "--email", "user@example.com",
+                ])
+        self.assertNotEqual(code, 0)
+        self.assertFalse(res["ok"])
+        self.assertEqual(res["error_code"], "AuthError")
+
+    def test_auth_login_env_password_bypasses_prompt(self) -> None:
+        err_buf = io.StringIO()
+        with patch.dict(os.environ, {"ERNIE_PASSWORD": "env-secret"}):
+            with patch("erniectrl.service.ErnieService.login_with_password") as mock_login:
+                mock_login.return_value = {
+                    "account_number": "A-DEMO0001",
+                    "email": "user@example.com",
+                    "transport": "auto",
+                    "auth_method": "kraken_email",
+                    "config_path": "/tmp/config.json",
+                }
+                with patch("erniectrl.cli.getpass.getpass") as mock_getpass:
+                    with redirect_stderr(err_buf):
+                        code, res = self._run_cli([
+                            "auth", "login",
+                            "--email", "user@example.com",
+                        ])
+        self.assertEqual(code, 0)
+        self.assertTrue(res["ok"])
+        self.assertEqual(err_buf.getvalue(), "")
+        mock_getpass.assert_not_called()
+        mock_login.assert_called_once_with(
+            email="user@example.com",
+            password="env-secret",
+            account_number="",
+            transport="auto",
+        )
+
     def test_auth_login_without_email_dispatches_to_browser_login(self) -> None:
         with patch("erniectrl.service.ErnieService.browser_login") as mock_browser:
             mock_browser.return_value = {"auth_method": "browser_session", "login_mode": "native"}
