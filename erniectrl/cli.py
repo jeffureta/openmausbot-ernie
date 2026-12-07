@@ -70,6 +70,11 @@ def _build_parser() -> argparse.ArgumentParser:
     auth_cfg.add_argument("--account", required=True)
     auth_cfg.add_argument("--api-key", required=True)
     auth_cfg.add_argument("--transport", choices=["auto", "api", "mock"], default="auto")
+    auth_cfg.add_argument("--api-base-url", default="")
+    auth_cfg.add_argument("--mpan", default="")
+    auth_cfg.add_argument("--elec-serial", default="")
+    auth_cfg.add_argument("--mprn", default="")
+    auth_cfg.add_argument("--gas-serial", default="")
     auth_login = auth_sub.add_parser("login", help="Login with Octopus Energy (native browser or email/password)")
     auth_login.add_argument("--email", default="")
     auth_login.add_argument("--account", default="")
@@ -232,7 +237,16 @@ def _dispatch(args: argparse.Namespace, service: ErnieService) -> Any:
     cmd = args.command
     if cmd == "auth":
         if args.auth_cmd == "configure":
-            return service.configure_auth(args.account, args.api_key, args.transport)
+            return service.configure_auth(
+                args.account,
+                args.api_key,
+                args.transport,
+                api_base_url=args.api_base_url,
+                electricity_mpan=args.mpan,
+                electricity_serial=args.elec_serial,
+                gas_mprn=args.mprn,
+                gas_serial=args.gas_serial,
+            )
         if args.auth_cmd == "login":
             if args.email:
                 if args.password_stdin:

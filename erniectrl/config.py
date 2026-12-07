@@ -26,6 +26,11 @@ class ErnieConfig:
     browser_session: bool = False
     eta_threshold_seconds: float = 10.0
     browser_timeout_ms: int = 20_000
+    api_base_url: str = "https://api.octopus.energy/v1"
+    electricity_mpan: str = ""
+    electricity_serial: str = ""
+    gas_mprn: str = ""
+    gas_serial: str = ""
 
     def __post_init__(self) -> None:
         if isinstance(self.data_dir, str):
@@ -136,6 +141,23 @@ def load_config(
             int(environ["ERNIE_BROWSER_TIMEOUT_MS"])
             if environ.get("ERNIE_BROWSER_TIMEOUT_MS")
             else int(file_data.get("browser_timeout_ms", 20_000))
+        ),
+        api_base_url=str(
+            environ.get("ERNIE_API_BASE_URL")
+            or file_data.get("api_base_url")
+            or "https://api.octopus.energy/v1"
+        ),
+        electricity_mpan=str(
+            environ.get("ERNIE_ELECTRICITY_MPAN") or file_data.get("electricity_mpan") or ""
+        ),
+        electricity_serial=str(
+            environ.get("ERNIE_ELECTRICITY_SERIAL") or file_data.get("electricity_serial") or ""
+        ),
+        gas_mprn=str(
+            environ.get("ERNIE_GAS_MPRN") or file_data.get("gas_mprn") or ""
+        ),
+        gas_serial=str(
+            environ.get("ERNIE_GAS_SERIAL") or file_data.get("gas_serial") or ""
         ),
     )
 

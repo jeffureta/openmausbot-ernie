@@ -25,6 +25,11 @@ class TestErnieConfig(unittest.TestCase):
         self.assertEqual(cfg.eta_threshold_seconds, 10.0)
         self.assertEqual(cfg.browser_timeout_ms, 20_000)
         self.assertEqual(cfg.resolved_profile_dir, cfg.data_dir / "chrome-profile")
+        self.assertEqual(cfg.api_base_url, "https://api.octopus.energy/v1")
+        self.assertEqual(cfg.electricity_mpan, "")
+        self.assertEqual(cfg.electricity_serial, "")
+        self.assertEqual(cfg.gas_mprn, "")
+        self.assertEqual(cfg.gas_serial, "")
 
     def test_has_credentials(self):
         self.assertFalse(ErnieConfig().has_credentials)
@@ -261,6 +266,51 @@ class TestErnieConfig(unittest.TestCase):
                 )
             finally:
                 os.chdir(orig_cwd)
+
+    def test_api_base_url_and_meter_overrides_env_file_and_save(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            cfg_file = tmp_path / "config.json"
+            cfg_file.write_text(
+                json.dumps(
+                    {
+                        "api_base_url": "https://example.invalid/v1",
+                        "electricity_mpan": "1000000000001",
+                        "electricity_serial": "E-FILE-01",
+                        "gas_mprn": "2000000001",
+                        "gas_serial": "G-FILE-01",
+                    }
+                )
+            )
+            cfg_from_file = load_config(data_dir=tmp_path, env={})
+            self.assertEqual(cfg_from_file.api_base_url, "https://example.invalid/v1")
+            self.assertEqual(cfg_from_file.electricity_mpan, "1000000000001")
+            self.assertEqual(cfg_from_file.electricity_serial, "E-FILE-01")
+            self.assertEqual(cfg_from_file.gas_mprn, "2000000001")
+            self.assertEqual(cfg_from_file.gas_serial, "G-FILE-01")
+
+            env = {
+                "ERNIE_DATA_DIR": str(tmp_path),
+                "ERNIE_API_BASE_URL": "https://override.invalid/v1",
+                "ERNIE_ELECTRICITY_MPAN": "1000000000002",
+                "ERNIE_ELECTRICITY_SERIAL": "E-ENV-02",
+                "ERNIE_GAS_MPRN": "2000000002",
+                "ERNIE_GAS_SERIAL": "G-ENV-02",
+            }
+            cfg_from_env = load_config(env=env)
+            self.assertEqual(cfg_from_env.api_base_url, "https://override.invalid/v1")
+            self.assertEqual(cfg_from_env.electricity_mpan, "1000000000002")
+            self.assertEqual(cfg_from_env.electricity_serial, "E-ENV-02")
+            self.assertEqual(cfg_from_env.gas_mprn, "2000000002")
+            self.assertEqual(cfg_from_env.gas_serial, "G-ENV-02")
+
+            save_config(cfg_from_env)
+            reloaded = load_config(data_dir=tmp_path, env={})
+            self.assertEqual(reloaded.api_base_url, "https://override.invalid/v1")
+            self.assertEqual(reloaded.electricity_mpan, "1000000000002")
+            self.assertEqual(reloaded.electricity_serial, "E-ENV-02")
+            self.assertEqual(reloaded.gas_mprn, "2000000002")
+            self.assertEqual(reloaded.gas_serial, "G-ENV-02")
 
 
 if __name__ == "__main__":
