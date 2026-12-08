@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import json
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -26,6 +27,7 @@ from erniectrl.models import (
     ValidationError,
 )
 from erniectrl.transport.redactor import PiiRedactor
+from erniectrl.transport.token_cache import TokenCache, make_credential_hash
 
 
 class OctopusApiClient:
@@ -52,6 +54,7 @@ class OctopusApiClient:
         gas_mprn: str = "",
         gas_serial: str = "",
         backend_graphql_url: str = "",
+        token_cache: Optional[TokenCache] = None,
     ) -> None:
         self._api_key = api_key
         self._account_number = account_number
@@ -72,6 +75,8 @@ class OctopusApiClient:
         self._jwt_token: Optional[str] = None
         self._account_cache: dict[str, dict[str, Any]] = {}
         self._graphql_account_cache: dict[str, dict[str, Any]] = {}
+        self._token_cache = token_cache
+        self._lock = threading.RLock()
 
     @property
     def has_api_credentials(self) -> bool:
@@ -184,46 +189,67 @@ class OctopusApiClient:
         self._jwt_token = str(token)
         return self._jwt_token
 
+    def _credential_hash(self) -> str:
+        return make_credential_hash(
+            api_key=self._api_key,
+            refresh_token=self._refresh_token,
+            email=self._email,
+            api_base_url=self._rest_base,
+        )
+
+    def _clear_jwt_cache(self) -> None:
+        with self._lock:
+            self._jwt_token = None
+            if self._token_cache is not None:
+                self._token_cache.clear()
+
     def _get_jwt_token(self) -> str:
-        if self._jwt_token:
-            return self._jwt_token
-        if self._api_key:
-            return self._obtain_jwt_with_api_key()
-        if self._refresh_token:
-            query = (
-                "mutation RefreshKrakenToken($refreshToken: String!) { "
-                "obtainKrakenToken(input: {refreshToken: $refreshToken}) { token refreshToken } }"
-            )
-            try:
-                payload = self._request_json(
-                    self._graphql_url,
-                    method="POST",
-                    body={"query": query, "variables": {"refreshToken": self._refresh_token}},
+        with self._lock:
+            if self._jwt_token:
+                return self._jwt_token
+            cred_hash = self._credential_hash()
+            if self._token_cache is not None:
+                cached = self._token_cache.get(cred_hash)
+                if cached:
+                    self._jwt_token = cached
+                    return cached
+
+            token: Optional[str] = None
+            if self._api_key:
+                token = self._obtain_jwt_with_api_key()
+            elif self._refresh_token:
+                query = (
+                    "mutation RefreshKrakenToken($refreshToken: String!) { "
+                    "obtainKrakenToken(input: {refreshToken: $refreshToken}) { token refreshToken } }"
                 )
-            except (AuthError, TransportError) as exc:
-                if self._api_key:
-                    return self._obtain_jwt_with_api_key()
-                raise AuthError(f"Octopus refresh token failed: {exc}") from exc
-            if payload.get("errors"):
-                if self._api_key:
-                    return self._obtain_jwt_with_api_key()
-                raise AuthError(f"Octopus refresh token failed: {payload['errors']}")
-            token_data = payload.get("data", {}).get("obtainKrakenToken") or {}
-            token = str(token_data.get("token") or "")
-            if not token:
-                if self._api_key:
-                    return self._obtain_jwt_with_api_key()
-                raise AuthError("Failed to refresh Kraken JWT token.")
-            self._jwt_token = token
-            new_refresh = str(token_data.get("refreshToken") or "")
-            if new_refresh:
-                self._refresh_token = new_refresh
-                if self._on_token_refresh:
-                    self._on_token_refresh(new_refresh)
-            return self._jwt_token
-        if self._email and self._password:
-            return self.authenticate_with_password(self._email, self._password)["token"]
-        raise AuthError("Octopus credentials (API key, refresh token, or email/password) are required.")
+                try:
+                    payload = self._request_json(
+                        self._graphql_url,
+                        method="POST",
+                        body={"query": query, "variables": {"refreshToken": self._refresh_token}},
+                    )
+                except (AuthError, TransportError) as exc:
+                    raise AuthError(f"Octopus refresh token failed: {exc}") from exc
+                if payload.get("errors"):
+                    raise AuthError(f"Octopus refresh token failed: {payload['errors']}")
+                token_data = payload.get("data", {}).get("obtainKrakenToken") or {}
+                token = str(token_data.get("token") or "")
+                if not token:
+                    raise AuthError("Failed to refresh Kraken JWT token.")
+                self._jwt_token = token
+                new_refresh = str(token_data.get("refreshToken") or "")
+                if new_refresh:
+                    self._refresh_token = new_refresh
+                    if self._on_token_refresh:
+                        self._on_token_refresh(new_refresh)
+            elif self._email and self._password:
+                token = self.authenticate_with_password(self._email, self._password)["token"]
+            else:
+                raise AuthError("Octopus credentials (API key, refresh token, or email/password) are required.")
+
+            if token and self._token_cache is not None:
+                self._token_cache.set(cred_hash, token)
+            return token
 
     @staticmethod
     def _is_jwt_expired_error(errors: Any) -> bool:
@@ -252,12 +278,12 @@ class OctopusApiClient:
                 )
             except AuthError:
                 if attempt == 0:
-                    self._jwt_token = None
+                    self._clear_jwt_cache()
                     continue
                 raise
             if payload.get("errors"):
                 if attempt == 0 and self._is_jwt_expired_error(payload["errors"]):
-                    self._jwt_token = None
+                    self._clear_jwt_cache()
                     continue
                 raise TransportError(f"Kraken GraphQL error: {payload['errors']}")
             return payload.get("data", {})
@@ -286,39 +312,47 @@ class OctopusApiClient:
         acct = account_number or self._account_number
         if not acct:
             raise AuthError("Octopus account number is required.")
-        if acct not in self._graphql_account_cache:
-            query = (
-                "query AccountDetails($accountNumber: String!) { "
-                "account(accountNumber: $accountNumber) { "
-                "number balance status "
-                "properties { "
-                "electricityMeterPoints { mpan meters { serialNumber } "
-                "agreements { tariff { "
-                "... on StandardTariff { tariffCode displayName } "
-                "... on HalfHourlyTariff { tariffCode displayName } "
-                "... on DayNightTariff { tariffCode displayName } "
-                "... on ThreeRateTariff { tariffCode displayName } "
-                "} validFrom validTo } } "
-                "gasMeterPoints { mprn meters { serialNumber } "
-                "agreements { tariff { "
-                "... on StandardTariff { tariffCode displayName } "
-                "} validFrom validTo } } "
-                "} } }"
-            )
-            data = self._graphql(query, {"accountNumber": acct})
-            self._graphql_account_cache[acct] = data.get("account") or {}
-        return self._graphql_account_cache[acct]
+        with self._lock:
+            if acct in self._graphql_account_cache:
+                return self._graphql_account_cache[acct]
+        query = (
+            "query AccountDetails($accountNumber: String!) { "
+            "account(accountNumber: $accountNumber) { "
+            "number balance status "
+            "properties { "
+            "electricityMeterPoints { mpan meters { serialNumber } "
+            "agreements { tariff { "
+            "... on StandardTariff { tariffCode displayName } "
+            "... on HalfHourlyTariff { tariffCode displayName } "
+            "... on DayNightTariff { tariffCode displayName } "
+            "... on ThreeRateTariff { tariffCode displayName } "
+            "} validFrom validTo } } "
+            "gasMeterPoints { mprn meters { serialNumber } "
+            "agreements { tariff { "
+            "... on StandardTariff { tariffCode displayName } "
+            "} validFrom validTo } } "
+            "} } }"
+        )
+        data = self._graphql(query, {"accountNumber": acct})
+        account_data = data.get("account") or {}
+        with self._lock:
+            self._graphql_account_cache[acct] = account_data
+            return self._graphql_account_cache[acct]
 
     def _fetch_account_raw(self, account_number: str) -> dict[str, Any]:
         acct = account_number or self._account_number
         if not acct:
             raise AuthError("Octopus account number is required.")
-        if acct not in self._account_cache:
-            url = f"{self._rest_base}/accounts/{urllib.parse.quote(acct)}/"
-            self._account_cache[acct] = self._request_json(
-                url, headers={"Authorization": self._basic_auth_header()}
-            )
-        return self._account_cache[acct]
+        with self._lock:
+            if acct in self._account_cache:
+                return self._account_cache[acct]
+        url = f"{self._rest_base}/accounts/{urllib.parse.quote(acct)}/"
+        account_data = self._request_json(
+            url, headers={"Authorization": self._basic_auth_header()}
+        )
+        with self._lock:
+            self._account_cache[acct] = account_data
+            return self._account_cache[acct]
 
     def get_account(self, account_number: str) -> AccountSnapshot:
         if not self._api_key:
@@ -439,9 +473,12 @@ class OctopusApiClient:
         fuel_type: FuelType,
         limit: int = 48,
         serial_number: str = "",
+        period_from: Optional[str] = None,
     ) -> list[ConsumptionInterval]:
         if not self._api_key:
-            return self._get_consumption_graphql(meter_id, fuel_type, limit=limit)
+            return self._get_consumption_graphql(
+                meter_id, fuel_type, limit=limit, period_from=period_from
+            )
         fuel_path = "electricity-meter-points" if fuel_type == FuelType.ELECTRICITY else "gas-meter-points"
         if not serial_number:
             if meter_id == self._electricity_mpan and self._electricity_serial:
@@ -457,6 +494,8 @@ class OctopusApiClient:
             f"{self._rest_base}/{fuel_path}/{urllib.parse.quote(meter_id)}"
             f"/meters/{urllib.parse.quote(serial_number)}/consumption/?page_size={int(limit)}"
         )
+        if period_from:
+            url += f"&period_from={urllib.parse.quote(period_from)}"
         data = self._request_json(url, headers={"Authorization": self._basic_auth_header()})
         return [
             ConsumptionInterval(
@@ -474,6 +513,7 @@ class OctopusApiClient:
         meter_id: str,
         fuel_type: FuelType,
         limit: int = 48,
+        period_from: Optional[str] = None,
     ) -> list[ConsumptionInterval]:
         acct = self._account_number
         if not acct:
@@ -497,11 +537,14 @@ class OctopusApiClient:
                 for meter in point.get("meters", []):
                     readings = meter.get("halfHourlyReadings") or meter.get("measurements") or []
                     for item in readings[:limit]:
+                        start_at = str(item.get("startAt") or item.get("interval_start") or "")
+                        if period_from and start_at < period_from:
+                            continue
                         intervals.append(
                             ConsumptionInterval(
                                 meter_id=meter_id,
                                 fuel_type=fuel_type,
-                                start_at=str(item.get("startAt") or item.get("interval_start") or ""),
+                                start_at=start_at,
                                 end_at=str(item.get("endAt") or item.get("interval_end") or ""),
                                 kwh=float(item.get("value") if item.get("value") is not None else item.get("consumption", 0.0)),
                             )

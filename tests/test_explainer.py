@@ -2,7 +2,7 @@
 
 import unittest
 
-from erniectrl.explainer import PlainAmericanExplainer
+from erniectrl.explainer import PlainAmericanExplainer, compute_autopay_health
 from erniectrl.models import (
     AccountSnapshot,
     AutoPaySchedule,
@@ -146,6 +146,78 @@ class TestPlainAmericanExplainer(unittest.TestCase):
         self.assertIn("£124.50", res["headline"])
         self.assertIn("balance_gbp", res["details"])
         self.assertIn("latest_bill_gbp", res["details"])
+        self.assertIn("autopay_health", res["details"])
+        self.assertIn(res["details"]["autopay_health"]["recommendation"], res["breakdown"])
+
+    def test_compact_mode_omits_jargon_glossary(self) -> None:
+        for res in (
+            self.explainer.explain_balance(self.account_credit, self.autopay, compact=True),
+            self.explainer.explain_bill(self.bill, self.tariffs, self.autopay, compact=True),
+            self.explainer.explain_usage(self.intervals, self.tariffs, compact=True),
+            self.explainer.explain_tariff(self.tariffs, compact=True),
+            self.explainer.explain_summary(
+                account=self.account_credit,
+                intervals=self.intervals,
+                tariffs=self.tariffs,
+                bills=[self.bill],
+                autopay=self.autopay,
+                compact=True,
+            ),
+        ):
+            self.assertNotIn("jargon_glossary", res)
+            self.assertIn("headline", res)
+            self.assertIn("breakdown", res)
+            self.assertIn("details", res)
+
+    def test_compute_autopay_health(self) -> None:
+        self.assertIsNone(compute_autopay_health(None, 150.0))
+        paused = AutoPaySchedule(account_number="A-DEMO0001", amount_pence=15000, collection_day=15, is_active=False)
+        self.assertIsNone(compute_autopay_health(paused, 150.0))
+        self.assertIsNone(compute_autopay_health(self.autopay, 0.0))
+
+        under = compute_autopay_health(self.autopay, 200.0)
+        self.assertIsNotNone(under)
+        assert under is not None
+        self.assertEqual(under["status"], "underpaying")
+        self.assertEqual(under["autopay_gbp"], 150.0)
+        self.assertEqual(under["monthly_diff_gbp"], -50.0)
+        self.assertTrue(len(under["recommendation"]) > 0)
+
+        credit = compute_autopay_health(self.autopay, 100.0)
+        self.assertIsNotNone(credit)
+        assert credit is not None
+        self.assertEqual(credit["status"], "building_credit")
+        self.assertEqual(credit["monthly_diff_gbp"], 50.0)
+
+        healthy = compute_autopay_health(self.autopay, 155.0)
+        self.assertIsNotNone(healthy)
+        assert healthy is not None
+        self.assertEqual(healthy["status"], "healthy")
+
+    def test_explain_usage_time_of_day_and_peak_tip(self) -> None:
+        peak_intervals = [
+            ConsumptionInterval(
+                meter_id="ELEC-DEMO-01",
+                fuel_type=FuelType.ELECTRICITY,
+                start_at="2026-12-01T17:00:00Z",
+                end_at="2026-12-01T17:30:00Z",
+                kwh=8.0,
+            ),
+            ConsumptionInterval(
+                meter_id="ELEC-DEMO-01",
+                fuel_type=FuelType.ELECTRICITY,
+                start_at="2026-12-01T09:00:00Z",
+                end_at="2026-12-01T09:30:00Z",
+                kwh=2.0,
+            ),
+        ]
+        res = self.explainer.explain_usage(peak_intervals, self.tariffs)
+        tod = res["details"]["time_of_day"]
+        self.assertEqual(set(tod.keys()), {"overnight", "morning", "afternoon", "evening_peak", "late_evening"})
+        self.assertEqual(tod["evening_peak"]["kwh"], 8.0)
+        self.assertEqual(tod["evening_peak"]["share_pct"], 80.0)
+        self.assertEqual(res["details"]["peak_window"], "evening_peak")
+        self.assertTrue(any("peak" in b.lower() and ("4pm" in b.lower() or "16:00" in b.lower() or "evening" in b.lower()) for b in res["breakdown"]))
 
 
 if __name__ == "__main__":

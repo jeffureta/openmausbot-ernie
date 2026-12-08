@@ -35,6 +35,7 @@ class OctopusTransport(Protocol):
         meter_id: str,
         fuel_type: FuelType,
         limit: int = 48,
+        period_from: Optional[str] = None,
     ) -> list[ConsumptionInterval]: ...
 
     def get_tariffs(self, account_number: str) -> list[TariffAgreement]: ...
@@ -190,9 +191,13 @@ class MockOctopusTransport:
         meter_id: str,
         fuel_type: FuelType,
         limit: int = 48,
+        period_from: Optional[str] = None,
     ) -> list[ConsumptionInterval]:
         intervals = self._intervals.get(meter_id, [])
-        return [i for i in intervals if i.fuel_type == fuel_type][:limit]
+        filtered = [i for i in intervals if i.fuel_type == fuel_type]
+        if period_from:
+            filtered = [i for i in filtered if i.start_at >= period_from]
+        return filtered[:limit]
 
     def get_tariffs(self, account_number: str) -> list[TariffAgreement]:
         self._check_account(account_number)

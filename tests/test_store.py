@@ -244,6 +244,67 @@ class TestSQLiteStore(unittest.TestCase):
         self.assertEqual(len(perks), 1)
         self.assertTrue(perks[0].is_claimed)
 
+    def test_autopay_roundtrip_and_indexes(self) -> None:
+        from erniectrl.models import AutoPaySchedule
+
+        self.assertIsNone(self.store.get_autopay("A-DEMO0001"))
+        sched = AutoPaySchedule(
+            account_number="A-DEMO0001",
+            amount_pence=12500,
+            collection_day=15,
+            is_active=True,
+        )
+        self.store.upsert_autopay(sched)
+        loaded = self.store.get_autopay("A-DEMO0001")
+        self.assertIsNotNone(loaded)
+        self.assertEqual(loaded.amount_pence, 12500)
+        self.assertEqual(loaded.collection_day, 15)
+        self.assertTrue(loaded.is_active)
+
+        indexes = {
+            row["name"]
+            for row in self.store.conn.execute(
+                "SELECT name FROM sqlite_master WHERE type='index'"
+            ).fetchall()
+        }
+        self.assertIn("idx_meter_points_account", indexes)
+        self.assertIn("idx_bills_account_issued", indexes)
+        self.assertIn("idx_audit_log_created", indexes)
+
+    def test_get_latest_consumption_timestamp_and_batch_upserts(self) -> None:
+        self.assertIsNone(self.store.get_latest_consumption_timestamp("M1"))
+        self.store.insert_consumption(
+            [
+                ConsumptionInterval("M1", FuelType.ELECTRICITY, "2026-01-01T00:00:00Z", "2026-01-01T00:30:00Z", 0.5),
+                ConsumptionInterval("M1", FuelType.ELECTRICITY, "2026-01-02T00:00:00Z", "2026-01-02T00:30:00Z", 0.7),
+            ]
+        )
+        self.assertEqual(self.store.get_latest_consumption_timestamp("M1"), "2026-01-02T00:00:00Z")
+
+        self.store.upsert_meter_points(
+            [
+                MeterPoint("M1", FuelType.ELECTRICITY, "S1", True, "A-1"),
+                MeterPoint("M2", FuelType.GAS, "S2", True, "A-1"),
+            ]
+        )
+        self.assertEqual(len(self.store.list_meter_points("A-1")), 2)
+
+        self.store.upsert_tariffs(
+            [
+                TariffAgreement("T1", "Tariff 1", FuelType.ELECTRICITY, 24.0, 50.0, 0.0, "2026-01-01", "2026-12-31"),
+                TariffAgreement("T2", "Tariff 2", FuelType.GAS, 6.0, 30.0, 0.0, "2026-01-01", "2026-12-31"),
+            ]
+        )
+        self.assertEqual(len(self.store.list_tariffs()), 2)
+
+        self.store.upsert_bills(
+            [
+                BillStatement("B1", "A-1", "2026-01-01", "2026-01-31", 10000, "2026-02-01", ""),
+                BillStatement("B2", "A-1", "2026-02-01", "2026-02-28", 9000, "2026-03-01", ""),
+            ]
+        )
+        self.assertEqual(len(self.store.list_bills("A-1")), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,11 +1,13 @@
 """Unit tests for BriefingEngine (TDD Red-Green-Refactor)."""
 
+from datetime import datetime, timezone
 import unittest
 
 from erniectrl.briefing import BriefingEngine
 from erniectrl.explainer import PlainAmericanExplainer
 from erniectrl.models import (
     AccountSnapshot,
+    AutoPaySchedule,
     BillStatement,
     ConsumptionInterval,
     FuelType,
@@ -119,6 +121,49 @@ class TestBriefingEngine(unittest.TestCase):
         # Second call with identical state should deduplicate all alerts
         second = self.engine.watch_alerts(self.account_number)
         self.assertEqual(len(second["alerts"]), 0)
+
+    def test_weekly_digest_includes_autopay_health(self) -> None:
+        autopay = AutoPaySchedule(
+            account_number=self.account_number,
+            amount_pence=5000,  # £50/month
+            collection_day=15,
+            is_active=True,
+        )
+        digest = self.engine.weekly_digest(self.account_number, autopay=autopay)
+        self.assertIn("autopay_health", digest)
+        self.assertIsNotNone(digest["autopay_health"])
+        self.assertEqual(digest["autopay_health"]["status"], "underpaying")
+
+    def test_watch_alerts_autopay_shortfall_tariff_expiring_and_stale_meter(self) -> None:
+        self.store.upsert_tariff(
+            TariffAgreement(
+                tariff_code="E-1R-FIX-26-12-01-A",
+                display_name="Fixed Octopus",
+                fuel_type=FuelType.ELECTRICITY,
+                unit_rate_pence=25.0,
+                standing_charge_pence=60.0,
+                valid_to="2026-12-20T00:00:00Z",
+            )
+        )
+        autopay = AutoPaySchedule(
+            account_number=self.account_number,
+            amount_pence=5000,  # £50/month, way below 14-day run-rate
+            collection_day=15,
+            is_active=True,
+        )
+        now = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
+        res = self.engine.watch_alerts(self.account_number, autopay=autopay, now=now)
+        by_type = {a["type"]: a for a in res["alerts"]}
+        self.assertIn("autopay_shortfall", by_type)
+        self.assertEqual(by_type["autopay_shortfall"]["severity"], "warning")
+        self.assertIn("tariff_expiring", by_type)
+        self.assertEqual(by_type["tariff_expiring"]["severity"], "warning")
+        self.assertIn("stale_meter", by_type)
+        self.assertEqual(by_type["stale_meter"]["severity"], "info")
+
+        # Deduplication on second call
+        res2 = self.engine.watch_alerts(self.account_number, autopay=autopay, now=now)
+        self.assertEqual(len(res2["alerts"]), 0)
 
 
 if __name__ == "__main__":

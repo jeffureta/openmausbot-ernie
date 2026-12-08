@@ -258,7 +258,7 @@ class TestErnieService(unittest.TestCase):
             progress_callback=lambda stage, idx, total, msg: events.append((stage, idx, total, msg)),
         )
         self.assertGreaterEqual(len(events), 5)
-        self.assertEqual([e[0] for e in events], ["account", "usage", "tariffs", "bills", "perks"])
+        self.assertEqual([e[0] for e in events], ["account", "usage", "tariffs", "bills", "perks", "autopay"])
 
     def test_doctor_and_estimate_delegate(self) -> None:
         with patch("erniectrl.service.run_doctor", return_value={"ok": True}) as mock_doc:
@@ -450,19 +450,16 @@ class TestErnieService(unittest.TestCase):
         )
         with patch("erniectrl.service.OctopusApiClient") as mock_client:
             self.service._build_transport(cfg)
-            mock_client.assert_called_once_with(
-                api_key="sk_live_DEMO",
-                account_number="A-DEMO0001",
-                email="",
-                password="",
-                refresh_token="",
-                on_token_refresh=self.service._persist_refresh_token,
-                api_base_url="https://example.invalid/v1",
-                electricity_mpan="1000000000001",
-                electricity_serial="E-SER-1",
-                gas_mprn="2000000001",
-                gas_serial="G-SER-1",
-            )
+            mock_client.assert_called_once()
+            _, kwargs = mock_client.call_args
+            self.assertEqual(kwargs["api_key"], "sk_live_DEMO")
+            self.assertEqual(kwargs["account_number"], "A-DEMO0001")
+            self.assertEqual(kwargs["api_base_url"], "https://example.invalid/v1")
+            self.assertEqual(kwargs["electricity_mpan"], "1000000000001")
+            self.assertEqual(kwargs["electricity_serial"], "E-SER-1")
+            self.assertEqual(kwargs["gas_mprn"], "2000000001")
+            self.assertEqual(kwargs["gas_serial"], "G-SER-1")
+            self.assertIsNotNone(kwargs["token_cache"])
 
     def test_configure_auth_updates_overrides_and_clears_refresh_token(self) -> None:
         self.service.config.refresh_token = "rt_stale"
@@ -539,6 +536,71 @@ class TestErnieService(unittest.TestCase):
         perks = self.service.store.list_perks()
         self.assertEqual(len(perks), 1)
         self.assertTrue(perks[0].is_claimed)
+
+    def test_sync_skips_fresh_scopes_and_includes_autopay(self) -> None:
+        first = self.service.sync(scope="all", days=7)
+        self.assertIn("autopay", first)
+        self.assertIsNotNone(self.service.store.get_sync_timestamp("autopay"))
+        self.assertIsNotNone(self.service.store.get_autopay("A-DEMO0001"))
+
+        second = self.service.sync(scope="all", days=7, force=False)
+        self.assertEqual(
+            set(second.get("skipped_fresh", [])),
+            {"account", "usage", "tariffs", "bills", "perks", "autopay"},
+        )
+
+        forced = self.service.sync(scope="autopay", force=True)
+        self.assertEqual(forced.get("skipped_fresh", []), [])
+
+    def test_sync_partial_failure_resilience_vs_single_scope(self) -> None:
+        with patch.object(self.service.transport, "get_bills", side_effect=RuntimeError("bills timeout")):
+            res = self.service.sync(scope="all", days=7)
+            self.assertIn("errors", res)
+            self.assertIn("bills", res["errors"])
+            self.assertIn("bills timeout", res["errors"]["bills"])
+            self.assertIsNotNone(self.service.store.get_account("A-DEMO0001"))
+
+            with self.assertRaises(RuntimeError):
+                self.service.sync(scope="bills", force=True)
+
+    def test_get_autopay_safe_uses_cache_first(self) -> None:
+        self.service.sync(scope="autopay")
+        with patch.object(self.service.transport, "get_autopay", side_effect=AssertionError("should not hit network")):
+            ap = self.service._get_autopay_safe("A-DEMO0001", allow_network=True)
+            self.assertIsNotNone(ap)
+
+    def test_ensure_fresh_returns_stale_cached_on_sync_failure(self) -> None:
+        self.service.sync(scope="all", days=7)
+        with patch.object(self.service, "sync", side_effect=RuntimeError("offline")):
+            status, warning = self.service._ensure_fresh(["account", "usage"], days=7, refresh=True)
+        self.assertEqual(status, "stale_cached")
+        self.assertEqual(warning, "offline")
+
+    def test_status_and_explain_compact_refresh(self) -> None:
+        st = self.service.status()
+        self.assertEqual(st["account_number"], "A-DEMO0001")
+        self.assertIn("headline", st)
+        self.assertIn("summary", st)
+        self.assertIn("autopay_health", st)
+        self.assertIn("alerts", st)
+        self.assertIn("open_perks", st)
+        self.assertIn("freshness", st)
+
+        exp = self.service.explain_summary(compact=True, refresh=False)
+        self.assertIn("headline", exp)
+
+        watch = self.service.briefing_watch(refresh=False)
+        self.assertIn("alerts", watch)
+
+    def test_token_cache_cleared_on_logout_and_configure_auth(self) -> None:
+        cache_path = self.data_dir / "token_cache.json"
+        cache_path.write_text('{"token": "abc"}', encoding="utf-8")
+        self.service.auth_logout()
+        self.assertFalse(cache_path.exists())
+
+        cache_path.write_text('{"token": "def"}', encoding="utf-8")
+        self.service.configure_auth(account_number="A-DEMO0001", api_key="sk_live_DEMO", transport="mock")
+        self.assertFalse(cache_path.exists())
 
 
 if __name__ == "__main__":

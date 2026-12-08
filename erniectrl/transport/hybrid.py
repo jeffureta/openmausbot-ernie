@@ -69,8 +69,15 @@ class HybridOctopusTransport:
         meter_id: str,
         fuel_type: FuelType,
         limit: int = 48,
+        period_from: Optional[str] = None,
     ) -> list[ConsumptionInterval]:
-        return self._call_api_or_browser("get_consumption", meter_id, fuel_type, limit=limit)
+        return self._call_api_or_browser(
+            "get_consumption",
+            meter_id,
+            fuel_type,
+            limit=limit,
+            period_from=period_from,
+        )
 
     def get_tariffs(self, account_number: str) -> list[TariffAgreement]:
         return self._call_api_or_browser("get_tariffs", account_number)

@@ -12,6 +12,10 @@ This document defines the canonical domain entities and plain-English terminolog
 - **TariffAgreement** (`TariffAgreement`): An active or historical energy tariff plan specifying `tariff_code`, `display_name`, `unit_rate_pence` (rate per kWh), `standing_charge_pence` (daily base fee), and `exit_fee_pence`.
 - **AccountBalance**: The monetary balance on an account (stored in pence/integer minor units or GBP float), where positive/credit means *account credit* and negative/debit means *amount owed*.
 - **AutoPaySchedule** (`AutoPaySchedule`): Recurring monthly payment configuration (amount in GBP, collection day `1..28`, active status).
+- **AutoPayHealth** (`AutoPayHealth`): Assessment of whether the current AutoPay schedule and account balance are on track, underpaying, or overpaying relative to recent usage and tariff rates.
+- **TimeOfDayBreakdown** (`TimeOfDayBreakdown`): Aggregated electricity usage split across time-of-day windows (e.g., peak, off-peak, night) to highlight when energy is consumed.
+- **FreshnessStatus** (`FreshnessStatus`): Cache staleness and smart-TTL state for synced scopes (last synced timestamp, TTL remaining, and whether a live refresh is needed).
+- **TokenCache** (`TokenCache`): Local cached authentication/session token metadata used to avoid unnecessary re-authentication while respecting expiry.
 - **PerkOffer** (`PerkOffer`): Harmless promotional/loyalty perks (e.g., Octoplus perk opt-in, Wheel of Fortune spin) that do not alter billing or contracts.
 - **ActionDraft** (`ActionDraft`): A staged, human-reviewable mutation proposal (`D-001`, `D-002`, ...) with `status` (`pending`, `approved`, `rejected`, `executed`, `failed`) and a unique `idempotency_key`.
 - **AuditEntry** (`AuditEntry`): An immutable, append-only log record of every guardrail decision, draft transition, or direct harmless perk execution.

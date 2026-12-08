@@ -390,6 +390,33 @@ class TestCli(unittest.TestCase):
         self.assertTrue(status_data["has_electricity_meter_override"])
         self.assertTrue(status_data["has_gas_meter_override"])
 
+    def test_compact_json_and_status_and_sync_force_and_refresh(self) -> None:
+        self._run_cli(["auth", "configure", "--account", "A-DEMO0001", "--api-key", "sk_live_DEMO", "--transport", "mock"])
+
+        code_sync, res_sync = self._run_cli(["sync", "--scope", "autopay", "--force"])
+        self.assertEqual(code_sync, 0)
+        self.assertEqual(res_sync["data"]["scope"], "autopay")
+
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code_compact = main(["--data-dir", self.data_dir, "--json", "--compact", "status", "--refresh"])
+        self.assertEqual(code_compact, 0)
+        raw = buf.getvalue().strip()
+        self.assertNotIn("\n", raw)
+        parsed = json.loads(raw)
+        self.assertTrue(parsed["ok"])
+        self.assertIn("headline", parsed["data"])
+
+        buf_human = io.StringIO()
+        with redirect_stdout(buf_human):
+            code_human = main(["--data-dir", self.data_dir, "explain", "summary", "--refresh"])
+        self.assertEqual(code_human, 0)
+        self.assertTrue(len(buf_human.getvalue().strip()) > 0)
+
+        code_watch, res_watch = self._run_cli(["briefing", "watch", "--refresh"])
+        self.assertEqual(code_watch, 0)
+        self.assertIn("alerts", res_watch["data"])
+
 
 if __name__ == "__main__":
     unittest.main()

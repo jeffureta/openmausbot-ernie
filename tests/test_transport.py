@@ -678,6 +678,104 @@ class TestOctopusApiClientEnhancements(unittest.TestCase):
         req = mock_urlopen.call_args[0][0]
         self.assertIn("/meters/E12345/consumption/", req.full_url)
 
+    def test_mock_and_hybrid_get_consumption_period_from(self) -> None:
+        mock = MockOctopusTransport()
+        all_items = mock.get_consumption("1200012345678", FuelType.ELECTRICITY, limit=200)
+        self.assertGreater(len(all_items), 2)
+        cutoff = all_items[len(all_items) // 2].start_at
+        filtered = mock.get_consumption("1200012345678", FuelType.ELECTRICITY, limit=200, period_from=cutoff)
+        self.assertTrue(all(item.start_at >= cutoff for item in filtered))
+        self.assertLess(len(filtered), len(all_items))
+
+        api_mock = MagicMock(has_api_credentials=True)
+        api_mock.get_consumption.return_value = filtered
+        hybrid = HybridOctopusTransport(api_client=api_mock)
+        hybrid_filtered = hybrid.get_consumption("1200012345678", FuelType.ELECTRICITY, limit=200, period_from=cutoff)
+        self.assertEqual(hybrid_filtered, filtered)
+        api_mock.get_consumption.assert_called_once_with(
+            "1200012345678", FuelType.ELECTRICITY, limit=200, period_from=cutoff
+        )
+
+    @patch("urllib.request.urlopen")
+    def test_api_client_get_consumption_period_from_rest_and_graphql(self, mock_urlopen: MagicMock) -> None:
+        mock_urlopen.return_value = _make_http_response({"results": []})
+        client = OctopusApiClient(
+            api_key="sk_live_TEST123",
+            account_number="A-DEMO0001",
+            electricity_mpan="1200012345678",
+            electricity_serial="E12345",
+        )
+        client.get_consumption(
+            "1200012345678",
+            FuelType.ELECTRICITY,
+            limit=10,
+            period_from="2026-01-01T00:00:00Z",
+        )
+        req = mock_urlopen.call_args[0][0]
+        self.assertIn("period_from=2026-01-01T00%3A00%3A00Z", req.full_url)
+
+        gql_client = OctopusApiClient(
+            account_number="A-DEMO0001",
+            graphql_executor=lambda q, v: {
+                "account": {
+                    "properties": [
+                        {
+                            "electricityMeterPoints": [
+                                {
+                                    "mpan": "1200012345678",
+                                    "meters": [
+                                        {
+                                            "halfHourlyReadings": [
+                                                {"startAt": "2026-01-01T00:00:00Z", "endAt": "2026-01-01T00:30:00Z", "value": 0.5},
+                                                {"startAt": "2026-01-02T00:00:00Z", "endAt": "2026-01-02T00:30:00Z", "value": 0.7},
+                                            ]
+                                        }
+                                    ],
+                                }
+                            ]
+                        }
+                    ]
+                }
+            },
+        )
+        gql_items = gql_client.get_consumption(
+            "1200012345678",
+            FuelType.ELECTRICITY,
+            limit=10,
+            period_from="2026-01-02T00:00:00Z",
+        )
+        self.assertEqual(len(gql_items), 1)
+        self.assertEqual(gql_items[0].start_at, "2026-01-02T00:00:00Z")
+
+    @patch("urllib.request.urlopen")
+    def test_api_client_token_cache_hit_miss_and_clear_on_expired(self, mock_urlopen: MagicMock) -> None:
+        import tempfile
+        from pathlib import Path
+        from erniectrl.transport.token_cache import TokenCache, make_credential_hash
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cache = TokenCache(Path(tmp) / "tokens.json")
+            cred_hash = make_credential_hash(api_key="sk_live_TEST123", api_base_url="https://api.octopus.energy/v1")
+            cache.set(cred_hash, "cached-jwt-token", expires_at=9999999999.0)
+
+            mock_urlopen.return_value = _make_http_response({"data": {"viewer": {"email": "user@example.com"}}})
+            client = OctopusApiClient(api_key="sk_live_TEST123", token_cache=cache)
+            data = client._graphql("query { viewer { email } }")
+            self.assertEqual(data["viewer"]["email"], "user@example.com")
+            self.assertEqual(mock_urlopen.call_count, 1)
+            self.assertEqual(mock_urlopen.call_args[0][0].headers["Authorization"], "JWT cached-jwt-token")
+
+            # Expired JWT error clears cache and retries
+            mock_urlopen.reset_mock()
+            mock_urlopen.side_effect = [
+                _make_http_response({"errors": [{"message": "KT-CT-1124 expired"}]}),
+                _make_http_response({"data": {"obtainKrakenToken": {"token": "fresh-jwt"}}}),
+                _make_http_response({"data": {"viewer": {"email": "user@example.com"}}}),
+            ]
+            data2 = client._graphql("query { viewer { email } }")
+            self.assertEqual(data2["viewer"]["email"], "user@example.com")
+            self.assertEqual(cache.get(cred_hash), "fresh-jwt")
+
 
 if __name__ == "__main__":
     unittest.main()

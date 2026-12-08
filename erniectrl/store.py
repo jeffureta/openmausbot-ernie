@@ -12,6 +12,7 @@ from erniectrl.models import (
     AccountSnapshot,
     ActionDraft,
     AuditEntry,
+    AutoPaySchedule,
     BillStatement,
     ConsumptionInterval,
     DraftStatus,
@@ -132,6 +133,18 @@ class SQLiteStore:
                 state_json TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS autopay_schedule (
+                account_number TEXT PRIMARY KEY,
+                amount_pence INTEGER NOT NULL,
+                collection_day INTEGER NOT NULL,
+                is_active INTEGER NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_meter_points_account ON meter_points(account_number);
+            CREATE INDEX IF NOT EXISTS idx_bills_account_issued ON bills(account_number, issued_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_audit_log_created ON audit_log(created_at DESC);
             """
         )
         self.conn.commit()
@@ -181,25 +194,33 @@ class SQLiteStore:
         return None
 
     def upsert_meter_point(self, meter: MeterPoint) -> None:
-        self.conn.execute(
-            """
-            INSERT INTO meter_points (meter_id, fuel_type, serial_number, is_smart, account_number)
-            VALUES (?, ?, ?, ?, ?)
-            ON CONFLICT(meter_id) DO UPDATE SET
-                fuel_type = excluded.fuel_type,
-                serial_number = excluded.serial_number,
-                is_smart = excluded.is_smart,
-                account_number = excluded.account_number
-            """,
-            (
-                meter.meter_id,
-                meter.fuel_type.value,
-                meter.serial_number,
-                int(meter.is_smart),
-                meter.account_number,
-            ),
-        )
-        self.conn.commit()
+        self.upsert_meter_points([meter])
+
+    def upsert_meter_points(self, meters: list[MeterPoint]) -> None:
+        if not meters:
+            return
+        with self.conn:
+            self.conn.executemany(
+                """
+                INSERT INTO meter_points (meter_id, fuel_type, serial_number, is_smart, account_number)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(meter_id) DO UPDATE SET
+                    fuel_type = excluded.fuel_type,
+                    serial_number = excluded.serial_number,
+                    is_smart = excluded.is_smart,
+                    account_number = excluded.account_number
+                """,
+                [
+                    (
+                        m.meter_id,
+                        m.fuel_type.value,
+                        m.serial_number,
+                        int(m.is_smart),
+                        m.account_number,
+                    )
+                    for m in meters
+                ],
+            )
 
     def list_meter_points(self, account_number: Optional[str] = None) -> list[MeterPoint]:
         if account_number is None:
@@ -257,34 +278,51 @@ class SQLiteStore:
             for r in rows
         ]
 
+    def get_latest_consumption_timestamp(self, meter_id: str) -> Optional[str]:
+        row = self.conn.execute(
+            "SELECT MAX(start_at) AS latest FROM consumption_intervals WHERE meter_id = ?",
+            (meter_id,),
+        ).fetchone()
+        if row and row["latest"]:
+            return str(row["latest"])
+        return None
+
     def upsert_tariff(self, tariff: TariffAgreement) -> None:
-        self.conn.execute(
-            """
-            INSERT INTO tariffs (
-                tariff_code, display_name, fuel_type, unit_rate_pence,
-                standing_charge_pence, exit_fee_pence, valid_from, valid_to
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(tariff_code) DO UPDATE SET
-                display_name = excluded.display_name,
-                fuel_type = excluded.fuel_type,
-                unit_rate_pence = excluded.unit_rate_pence,
-                standing_charge_pence = excluded.standing_charge_pence,
-                exit_fee_pence = excluded.exit_fee_pence,
-                valid_from = excluded.valid_from,
-                valid_to = excluded.valid_to
-            """,
-            (
-                tariff.tariff_code,
-                tariff.display_name,
-                tariff.fuel_type.value,
-                tariff.unit_rate_pence,
-                tariff.standing_charge_pence,
-                tariff.exit_fee_pence,
-                tariff.valid_from,
-                tariff.valid_to,
-            ),
-        )
-        self.conn.commit()
+        self.upsert_tariffs([tariff])
+
+    def upsert_tariffs(self, tariffs: list[TariffAgreement]) -> None:
+        if not tariffs:
+            return
+        with self.conn:
+            self.conn.executemany(
+                """
+                INSERT INTO tariffs (
+                    tariff_code, display_name, fuel_type, unit_rate_pence,
+                    standing_charge_pence, exit_fee_pence, valid_from, valid_to
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(tariff_code) DO UPDATE SET
+                    display_name = excluded.display_name,
+                    fuel_type = excluded.fuel_type,
+                    unit_rate_pence = excluded.unit_rate_pence,
+                    standing_charge_pence = excluded.standing_charge_pence,
+                    exit_fee_pence = excluded.exit_fee_pence,
+                    valid_from = excluded.valid_from,
+                    valid_to = excluded.valid_to
+                """,
+                [
+                    (
+                        t.tariff_code,
+                        t.display_name,
+                        t.fuel_type.value,
+                        t.unit_rate_pence,
+                        t.standing_charge_pence,
+                        t.exit_fee_pence,
+                        t.valid_from,
+                        t.valid_to,
+                    )
+                    for t in tariffs
+                ],
+            )
 
     def list_tariffs(self, fuel_type: Optional[FuelType] = None) -> list[TariffAgreement]:
         if fuel_type is None:
@@ -309,31 +347,76 @@ class SQLiteStore:
         ]
 
     def upsert_bill(self, bill: BillStatement) -> None:
-        self.conn.execute(
-            """
-            INSERT INTO bills (
-                statement_id, account_number, period_start, period_end,
-                amount_pence, issued_at, pdf_url
-            ) VALUES (?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(statement_id) DO UPDATE SET
-                account_number = excluded.account_number,
-                period_start = excluded.period_start,
-                period_end = excluded.period_end,
-                amount_pence = excluded.amount_pence,
-                issued_at = excluded.issued_at,
-                pdf_url = excluded.pdf_url
-            """,
-            (
-                bill.statement_id,
-                bill.account_number,
-                bill.period_start,
-                bill.period_end,
-                bill.amount_pence,
-                bill.issued_at,
-                bill.pdf_url,
-            ),
+        self.upsert_bills([bill])
+
+    def upsert_bills(self, bills: list[BillStatement]) -> None:
+        if not bills:
+            return
+        with self.conn:
+            self.conn.executemany(
+                """
+                INSERT INTO bills (
+                    statement_id, account_number, period_start, period_end,
+                    amount_pence, issued_at, pdf_url
+                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(statement_id) DO UPDATE SET
+                    account_number = excluded.account_number,
+                    period_start = excluded.period_start,
+                    period_end = excluded.period_end,
+                    amount_pence = excluded.amount_pence,
+                    issued_at = excluded.issued_at,
+                    pdf_url = excluded.pdf_url
+                """,
+                [
+                    (
+                        b.statement_id,
+                        b.account_number,
+                        b.period_start,
+                        b.period_end,
+                        b.amount_pence,
+                        b.issued_at,
+                        b.pdf_url,
+                    )
+                    for b in bills
+                ],
+            )
+
+    def upsert_autopay(self, schedule: AutoPaySchedule) -> None:
+        now = _utc_now()
+        with self.conn:
+            self.conn.execute(
+                """
+                INSERT INTO autopay_schedule (
+                    account_number, amount_pence, collection_day, is_active, updated_at
+                ) VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(account_number) DO UPDATE SET
+                    amount_pence = excluded.amount_pence,
+                    collection_day = excluded.collection_day,
+                    is_active = excluded.is_active,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    schedule.account_number,
+                    schedule.amount_pence,
+                    schedule.collection_day,
+                    int(schedule.is_active),
+                    now,
+                ),
+            )
+
+    def get_autopay(self, account_number: str) -> Optional[AutoPaySchedule]:
+        row = self.conn.execute(
+            "SELECT * FROM autopay_schedule WHERE account_number = ?",
+            (account_number,),
+        ).fetchone()
+        if not row:
+            return None
+        return AutoPaySchedule(
+            account_number=row["account_number"],
+            amount_pence=row["amount_pence"],
+            collection_day=row["collection_day"],
+            is_active=bool(row["is_active"]),
         )
-        self.conn.commit()
 
     def list_bills(self, account_number: str) -> list[BillStatement]:
         rows = self.conn.execute(

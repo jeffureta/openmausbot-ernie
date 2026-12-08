@@ -8,13 +8,16 @@ Ernie is a plain-American-English Octopus Energy UK assistant and CLI (`erniectr
 # 1. Configure demo credentials (no network required)
 python3 -m erniectrl.cli auth configure --account A-DEMO0001 --api-key sk_live_DEMO_KEY --transport mock
 
-# 2. Sync mock account, usage, tariffs, bills, and perks
+# 2. Sync mock account, usage, tariffs, bills, and perks (smart-TTL incremental sync; pass --force to bypass TTL)
 python3 -m erniectrl.cli sync --scope all --days 30
 
-# 3. Get a plain American English summary
+# 3. Run the default one-shot status check (balance, AutoPay health, and freshness in compact JSON)
+python3 -m erniectrl.cli status --json --compact
+
+# 4. Get a plain American English summary
 python3 -m erniectrl.cli explain summary --json
 
-# 4. Generate a usage graph (ASCII, SVG, and HTML report)
+# 5. Generate a usage graph (ASCII, SVG, and HTML report)
 python3 -m erniectrl.cli usage graph --period week --fuel all --json
 ```
 

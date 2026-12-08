@@ -40,11 +40,45 @@ def _error_payload(err: Exception) -> dict[str, Any]:
     }
 
 
-def _emit(data: Any, as_json: bool) -> None:
+def _emit(data: Any, as_json: bool, compact: bool = False) -> None:
     if as_json:
-        print(json.dumps({"ok": True, "data": serialize(data)}, indent=2))
-    else:
-        print(json.dumps(serialize(data), indent=2))
+        print(
+            json.dumps(
+                {"ok": True, "data": serialize(data)},
+                separators=(",", ":") if compact else None,
+                indent=None if compact else 2,
+            )
+        )
+        return
+    if isinstance(data, dict) and "headline" in data:
+        lines: list[str] = [str(data["headline"])]
+        breakdown = data.get("breakdown")
+        if isinstance(breakdown, list) and breakdown:
+            for item in breakdown:
+                lines.append(f"  - {item}")
+        alerts = data.get("alerts")
+        if isinstance(alerts, list) and alerts:
+            lines.append("Alerts:")
+            for alert in alerts:
+                if isinstance(alert, dict):
+                    lines.append(f"  - {alert.get('message') or alert.get('title') or alert}")
+                else:
+                    lines.append(f"  - {alert}")
+        open_perks = data.get("open_perks")
+        if isinstance(open_perks, list) and open_perks:
+            lines.append("Open perks:")
+            for perk in open_perks:
+                if isinstance(perk, dict):
+                    lines.append(f"  - {perk.get('title') or perk.get('perk_id') or perk}")
+                else:
+                    lines.append(f"  - {perk}")
+        if data.get("sync_warning"):
+            lines.append(f"Warning ({data.get('freshness_status', 'stale')}): {data['sync_warning']}")
+        elif data.get("cached_offline"):
+            lines.append("Note: showing cached offline data.")
+        print("\n".join(lines))
+        return
+    print(json.dumps(serialize(data), indent=2))
 
 
 def _prompt_password(hide_password: bool = False) -> str:
@@ -59,6 +93,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="erniectrl", description="Ernie — Octopus Energy UK assistant CLI")
     parser.add_argument("--data-dir", default=None, help="Override data directory")
     parser.add_argument("--json", action="store_true", dest="as_json", help="Output structured JSON")
+    parser.add_argument("--compact", action="store_true", help="Compact JSON output")
     parser.add_argument("--progress", action="store_true", help="Emit NDJSON progress events to stderr")
 
     sub = parser.add_subparsers(dest="command", required=True)
@@ -101,19 +136,29 @@ def _build_parser() -> argparse.ArgumentParser:
 
     # sync
     sync_p = sub.add_parser("sync", help="Sync account data")
-    sync_p.add_argument("--scope", choices=["all", "account", "usage", "bills", "tariffs", "perks"], default="all")
+    sync_p.add_argument("--scope", choices=["all", "account", "usage", "bills", "tariffs", "perks", "autopay"], default="all")
     sync_p.add_argument("--days", type=int, default=30)
+    sync_p.add_argument("--force", action="store_true", help="Force sync even if cached data is fresh")
+
+    # status
+    status_p = sub.add_parser("status", help="Account health and freshness status")
+    status_p.add_argument("--refresh", action="store_true", help="Force refresh before reporting status")
 
     # explain
     exp_p = sub.add_parser("explain", help="Plain American English explanations")
     exp_sub = exp_p.add_subparsers(dest="explain_cmd", required=True)
-    exp_sub.add_parser("summary", help="Explain overall account summary")
+    exp_sum = exp_sub.add_parser("summary", help="Explain overall account summary")
+    exp_sum.add_argument("--refresh", action="store_true")
     exp_bill = exp_sub.add_parser("bill", help="Explain a bill")
     exp_bill.add_argument("bill_id", nargs="?", default=None)
+    exp_bill.add_argument("--refresh", action="store_true")
     exp_usage = exp_sub.add_parser("usage", help="Explain usage")
     exp_usage.add_argument("--period", choices=["day", "week", "month"], default="week")
-    exp_sub.add_parser("tariff", help="Explain current tariffs")
-    exp_sub.add_parser("balance", help="Explain current balance")
+    exp_usage.add_argument("--refresh", action="store_true")
+    exp_tar = exp_sub.add_parser("tariff", help="Explain current tariffs")
+    exp_tar.add_argument("--refresh", action="store_true")
+    exp_bal = exp_sub.add_parser("balance", help="Explain current balance")
+    exp_bal.add_argument("--refresh", action="store_true")
 
     # account
     acct_p = sub.add_parser("account", help="Account commands")
@@ -204,8 +249,10 @@ def _build_parser() -> argparse.ArgumentParser:
     # briefing
     br_p = sub.add_parser("briefing", help="Briefings and alerts")
     br_sub = br_p.add_subparsers(dest="briefing_cmd", required=True)
-    br_sub.add_parser("weekly", help="Weekly digest")
-    br_sub.add_parser("watch", help="Watch alerts")
+    br_weekly = br_sub.add_parser("weekly", help="Weekly digest")
+    br_weekly.add_argument("--refresh", action="store_true")
+    br_watch = br_sub.add_parser("watch", help="Watch alerts")
+    br_watch.add_argument("--refresh", action="store_true")
 
     # audit
     au_p = sub.add_parser("audit", help="Audit log")
@@ -291,19 +338,27 @@ def _dispatch(args: argparse.Namespace, service: ErnieService) -> Any:
         return service.sync(
             scope=args.scope,
             days=args.days,
+            force=getattr(args, "force", False),
             progress_callback=reporter.emit if reporter.enabled else None,
         )
+    if cmd == "status":
+        return service.status(
+            refresh=getattr(args, "refresh", False),
+            compact=getattr(args, "compact", False),
+        )
     if cmd == "explain":
+        compact = getattr(args, "compact", False)
+        refresh = getattr(args, "refresh", False)
         if args.explain_cmd == "summary":
-            return service.explain_summary()
+            return service.explain_summary(compact=compact, refresh=refresh)
         if args.explain_cmd == "bill":
-            return service.explain_bill(args.bill_id)
+            return service.explain_bill(args.bill_id, compact=compact, refresh=refresh)
         if args.explain_cmd == "usage":
-            return service.explain_usage(args.period)
+            return service.explain_usage(args.period, compact=compact, refresh=refresh)
         if args.explain_cmd == "tariff":
-            return service.explain_tariff()
+            return service.explain_tariff(compact=compact, refresh=refresh)
         if args.explain_cmd == "balance":
-            return service.explain_balance()
+            return service.explain_balance(compact=compact, refresh=refresh)
     if cmd == "account":
         return service.get_account()
     if cmd == "bills":
@@ -350,9 +405,10 @@ def _dispatch(args: argparse.Namespace, service: ErnieService) -> Any:
         if args.drafts_cmd == "execute":
             return service.execute_draft(args.id)
     if cmd == "briefing":
+        refresh = getattr(args, "refresh", False)
         if args.briefing_cmd == "weekly":
-            return service.briefing_weekly()
-        return service.briefing_watch()
+            return service.briefing_weekly(refresh=refresh)
+        return service.briefing_watch(refresh=refresh)
     if cmd == "audit":
         return service.list_audit(args.limit)
     if cmd == "inspect":
@@ -380,7 +436,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 TimingStore(config.data_dir).record(args.command, elapsed_ms)
             except Exception:
                 pass
-        _emit(result, as_json=args.as_json)
+        _emit(result, as_json=args.as_json, compact=getattr(args, "compact", False))
         return 0
     except Exception as exc:
         elapsed_ms = int((time.monotonic() - start) * 1000)

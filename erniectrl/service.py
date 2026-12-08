@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, is_dataclass
 from datetime import datetime, timedelta, timezone
 from enum import Enum
@@ -32,6 +33,7 @@ from erniectrl.transport import (
     OctopusTransport,
     PlaywrightFallbackDriver,
 )
+from erniectrl.transport.token_cache import TokenCache
 
 
 def serialize(obj: Any) -> Any:
@@ -53,6 +55,15 @@ def serialize(obj: Any) -> Any:
 
 class ErnieService:
     """Façade wiring config, SQLite store, guardrails, explainers, briefings, and transport."""
+
+    DEFAULT_SCOPE_TTLS_HOURS: dict[str, float] = {
+        "account": 1.0,
+        "usage": 1.0,
+        "tariffs": 24.0,
+        "bills": 24.0,
+        "perks": 6.0,
+        "autopay": 6.0,
+    }
 
     def __init__(
         self,
@@ -104,6 +115,7 @@ class ErnieService:
                 account = config.account_number or "A-DEMO0001"
         if not config.has_credentials:
             raise AuthError("Octopus credentials (API key, refresh token, or email/password) are not configured.")
+        token_cache = TokenCache(config.data_dir / "token_cache.json")
         if mode == "api":
             return OctopusApiClient(
                 api_key=config.api_key,
@@ -117,6 +129,7 @@ class ErnieService:
                 electricity_serial=config.electricity_serial,
                 gas_mprn=config.gas_mprn,
                 gas_serial=config.gas_serial,
+                token_cache=token_cache,
             )
         # auto / hybrid
         api_client = OctopusApiClient(
@@ -131,6 +144,7 @@ class ErnieService:
             electricity_serial=config.electricity_serial,
             gas_mprn=config.gas_mprn,
             gas_serial=config.gas_serial,
+            token_cache=token_cache,
         )
         browser_driver = self._build_browser_driver(config)
         return HybridOctopusTransport(api_client=api_client, browser_driver=browser_driver)
@@ -219,6 +233,7 @@ class ErnieService:
         if gas_serial.strip():
             self.config.gas_serial = gas_serial.strip()
         path = save_config(self.config)
+        TokenCache(self.config.data_dir / "token_cache.json").clear()
         self.transport = self._build_transport(self.config)
         if not self.config.account_number and (self.config.refresh_token or self.config.api_key):
             self._try_auto_discover_account()
@@ -250,6 +265,7 @@ class ErnieService:
         self.config.account_number = acct
         self.config.transport = transport.strip().lower()
         path = save_config(self.config)
+        TokenCache(self.config.data_dir / "token_cache.json").clear()
         self.transport = self._build_transport(self.config)
         if not self.config.account_number and (self.config.refresh_token or self.config.api_key):
             self._try_auto_discover_account()
@@ -294,6 +310,7 @@ class ErnieService:
         self.config.account_number = ""
         self.config.browser_session = False
         save_config(self.config)
+        TokenCache(self.config.data_dir / "token_cache.json").clear()
         self._build_browser_driver().clear_session()
         return {"logged_out": True, "browser_session_cleared": True}
 
@@ -318,6 +335,7 @@ class ErnieService:
         self.config.password = ""
         self.config.transport = transport.strip().lower()
         path = save_config(self.config)
+        TokenCache(self.config.data_dir / "token_cache.json").clear()
         self.transport = self._build_transport(self.config)
         if not self.config.account_number and (self.config.refresh_token or self.config.api_key):
             self._try_auto_discover_account()
@@ -365,6 +383,7 @@ class ErnieService:
         self.config.password = ""
         self.config.transport = (transport or self.config.transport or "auto").strip().lower()
         path = save_config(self.config)
+        TokenCache(self.config.data_dir / "token_cache.json").clear()
         self.transport = self._build_transport(self.config)
         if not self.config.account_number and (self.config.refresh_token or self.config.api_key):
             self._try_auto_discover_account()
@@ -420,69 +439,170 @@ class ErnieService:
             store=store,
         )
 
+    def _is_scope_fresh(self, scope: str, account_number: str) -> bool:
+        ts_raw = self.store.get_sync_timestamp(scope)
+        if not ts_raw:
+            return False
+        try:
+            synced_at = datetime.fromisoformat(ts_raw.replace("Z", "+00:00"))
+            if synced_at.tzinfo is None:
+                synced_at = synced_at.replace(tzinfo=timezone.utc)
+        except ValueError:
+            return False
+        ttl_hours = self.DEFAULT_SCOPE_TTLS_HOURS.get(scope, 1.0)
+        if datetime.now(timezone.utc) - synced_at > timedelta(hours=ttl_hours):
+            return False
+        if scope == "account":
+            return self.store.get_account(account_number) is not None
+        if scope == "usage":
+            meters = self.store.list_meter_points(account_number)
+            return any(bool(self.store.list_consumption(m.meter_id, limit=1)) for m in meters)
+        if scope == "tariffs":
+            return bool(self.store.list_tariffs())
+        if scope == "bills":
+            return bool(self.store.list_bills(account_number))
+        if scope == "perks":
+            return True
+        if scope == "autopay":
+            return self.store.get_autopay(account_number) is not None
+        return False
+
     def sync(
         self,
         scope: str = "all",
         days: int = 30,
+        force: bool = False,
         progress_callback: Optional[Callable[[str, int, int, str], None]] = None,
     ) -> dict[str, Any]:
         account_number = self._require_account_number()
-        scopes = {"account", "usage", "bills", "tariffs", "perks"} if scope == "all" else {scope}
-        ordered_stages = [s for s in ("account", "usage", "tariffs", "bills", "perks") if s in scopes]
+        all_scopes = ("account", "usage", "tariffs", "bills", "perks", "autopay")
+        requested_scopes = set(all_scopes) if scope == "all" else {scope}
+        skipped_fresh: list[str] = []
+        if not force:
+            needed_scopes = set()
+            for s in requested_scopes:
+                if self._is_scope_fresh(s, account_number):
+                    skipped_fresh.append(s)
+                else:
+                    needed_scopes.add(s)
+        else:
+            needed_scopes = set(requested_scopes)
+
+        ordered_stages = [s for s in all_scopes if s in needed_scopes]
         total_stages = len(ordered_stages)
         stage_index = {s: idx for idx, s in enumerate(ordered_stages, start=1)}
         counts: dict[str, Any] = {"account_number": account_number, "scope": scope}
+        if skipped_fresh:
+            counts["skipped_fresh"] = sorted(skipped_fresh)
+        errors: dict[str, str] = {}
 
         def _emit(stage: str) -> None:
             if progress_callback is not None and stage in stage_index:
                 progress_callback(stage, stage_index[stage], total_stages, f"Syncing {stage}...")
 
-        if "account" in scopes or "usage" in scopes:
-            if "account" in scopes:
+        def _handle_error(s: str, exc: Exception) -> None:
+            if scope != "all":
+                raise exc
+            errors[s] = str(exc)
+
+        if "account" in needed_scopes or "usage" in needed_scopes:
+            if "account" in needed_scopes:
                 _emit("account")
-            acct = self.transport.get_account(account_number)
-            self.store.upsert_account(acct)
-            meters = self.transport.list_meter_points(account_number)
-            for meter in meters:
-                self.store.upsert_meter_point(meter)
-            counts["meters"] = len(meters)
-            if "account" in scopes:
-                self.store.set_sync_timestamp("account")
+            try:
+                acct = self.transport.get_account(account_number)
+                self.store.upsert_account(acct)
+                meters = self.transport.list_meter_points(account_number)
+                self.store.upsert_meter_points(meters)
+                counts["meters"] = len(meters)
+                if "account" in needed_scopes:
+                    self.store.set_sync_timestamp("account")
+            except Exception as exc:
+                if "account" in needed_scopes:
+                    _handle_error("account", exc)
+                elif scope != "all":
+                    raise
 
-        if "usage" in scopes:
-            _emit("usage")
-            meters = self.store.list_meter_points(account_number)
+        concurrent_scopes = [s for s in ("usage", "tariffs", "bills", "perks", "autopay") if s in needed_scopes]
+        if concurrent_scopes:
+            meters_for_usage = self.store.list_meter_points(account_number) if "usage" in concurrent_scopes else []
+            period_from_by_meter = {
+                m.meter_id: (None if force else self.store.get_latest_consumption_timestamp(m.meter_id))
+                for m in meters_for_usage
+            }
             limit = max(1, days) * 48
-            total_intervals = 0
-            for meter in meters:
-                intervals = self.transport.get_consumption(meter.meter_id, meter.fuel_type, limit=limit)
-                total_intervals += self.store.insert_consumption(intervals)
-            counts["consumption_intervals"] = total_intervals
-            self.store.set_sync_timestamp("usage")
 
-        if "tariffs" in scopes:
-            _emit("tariffs")
-            tariffs = self.transport.get_tariffs(account_number)
-            for tariff in tariffs:
-                self.store.upsert_tariff(tariff)
-            counts["tariffs"] = len(tariffs)
-            self.store.set_sync_timestamp("tariffs")
+            def _fetch_usage() -> list[Any]:
+                all_intervals: list[Any] = []
+                for meter in meters_for_usage:
+                    period_from = period_from_by_meter.get(meter.meter_id)
+                    if period_from:
+                        try:
+                            intervals = self.transport.get_consumption(
+                                meter.meter_id,
+                                meter.fuel_type,
+                                limit=limit,
+                                period_from=period_from,
+                            )
+                        except TypeError:
+                            intervals = self.transport.get_consumption(
+                                meter.meter_id,
+                                meter.fuel_type,
+                                limit=limit,
+                            )
+                    else:
+                        intervals = self.transport.get_consumption(
+                            meter.meter_id,
+                            meter.fuel_type,
+                            limit=limit,
+                        )
+                    all_intervals.extend(intervals)
+                return all_intervals
 
-        if "bills" in scopes:
-            _emit("bills")
-            bills = self.transport.get_bills(account_number)
-            for bill in bills:
-                self.store.upsert_bill(bill)
-            counts["bills"] = len(bills)
-            self.store.set_sync_timestamp("bills")
+            fetchers: dict[str, Callable[[], Any]] = {
+                "usage": _fetch_usage,
+                "tariffs": lambda: self.transport.get_tariffs(account_number),
+                "bills": lambda: self.transport.get_bills(account_number),
+                "perks": lambda: self.transport.get_perks(account_number),
+                "autopay": lambda: self.transport.get_autopay(account_number),
+            }
 
-        if "perks" in scopes:
-            _emit("perks")
-            perks = self.transport.get_perks(account_number)
-            self.store.replace_perks(perks)
-            counts["perks"] = len(perks)
-            self.store.set_sync_timestamp("perks")
+            for s in concurrent_scopes:
+                _emit(s)
 
+            with ThreadPoolExecutor(max_workers=4) as executor:
+                future_map = {s: executor.submit(fetchers[s]) for s in concurrent_scopes}
+                results: dict[str, Any] = {}
+                for s, fut in future_map.items():
+                    try:
+                        results[s] = fut.result()
+                    except Exception as exc:
+                        _handle_error(s, exc)
+
+            # All SQLite writes execute on the main thread
+            if "usage" in results:
+                counts["consumption_intervals"] = self.store.insert_consumption(results["usage"])
+                self.store.set_sync_timestamp("usage")
+            if "tariffs" in results:
+                self.store.upsert_tariffs(results["tariffs"])
+                counts["tariffs"] = len(results["tariffs"])
+                self.store.set_sync_timestamp("tariffs")
+            if "bills" in results:
+                self.store.upsert_bills(results["bills"])
+                counts["bills"] = len(results["bills"])
+                self.store.set_sync_timestamp("bills")
+            if "perks" in results:
+                self.store.replace_perks(results["perks"])
+                counts["perks"] = len(results["perks"])
+                self.store.set_sync_timestamp("perks")
+            if "autopay" in results:
+                ap = results["autopay"]
+                if ap is not None:
+                    self.store.upsert_autopay(ap)
+                counts["autopay"] = 1 if ap is not None else 0
+                self.store.set_sync_timestamp("autopay")
+
+        if errors:
+            counts["errors"] = errors
         return counts
 
     def get_account(self) -> dict[str, Any]:
@@ -617,14 +737,60 @@ class ErnieService:
             self.store.replace_perks(perks)
         return serialize(perks)
 
-    def _get_autopay_safe(self) -> Optional[AutoPaySchedule]:
+    def _get_autopay_safe(
+        self,
+        account_number: Optional[str] = None,
+        allow_network: bool = False,
+    ) -> Optional[AutoPaySchedule]:
+        acct = account_number
+        if acct is None:
+            try:
+                acct = self._require_account_number()
+            except Exception:
+                return None
+        cached = self.store.get_autopay(acct)
+        if cached is not None:
+            return cached
+        if not allow_network:
+            return None
         try:
-            return self.transport.get_autopay(self._require_account_number())
+            ap = self.transport.get_autopay(acct)
+            if ap is not None:
+                self.store.upsert_autopay(ap)
+            return ap
         except Exception:
             return None
 
-    def explain_summary(self) -> dict[str, Any]:
+    def _ensure_fresh(
+        self,
+        scopes: list[str] | set[str],
+        days: int = 14,
+        refresh: bool = False,
+    ) -> tuple[str, Optional[str]]:
         account_number, offline = self._resolve_read_account()
+        if offline:
+            return ("cached_offline", None)
+        needed = list(scopes) if refresh else [s for s in scopes if not self._is_scope_fresh(s, account_number)]
+        if not needed:
+            return ("fresh", None)
+        try:
+            if set(needed) >= {"account", "usage", "tariffs", "bills", "perks", "autopay"}:
+                self.sync(scope="all", days=days, force=refresh)
+            else:
+                for s in needed:
+                    self.sync(scope=s, days=days, force=refresh)
+            return ("fresh", None)
+        except Exception as exc:
+            has_cached = self.store.get_account(account_number) is not None or bool(self.store.list_tariffs())
+            if has_cached:
+                return ("stale_cached", str(exc))
+            raise
+
+    def explain_summary(self, compact: bool = False, refresh: bool = False) -> dict[str, Any]:
+        account_number, offline = self._resolve_read_account()
+        freshness_status, sync_warning = self._ensure_fresh(
+            ["account", "usage", "tariffs", "bills", "autopay"], days=14, refresh=refresh
+        )
         acct = self.store.get_account(account_number)
         if acct is None:
             if offline:
@@ -641,26 +807,42 @@ class ErnieService:
             intervals=intervals,
             tariffs=tariffs,
             bills=bills,
-            autopay=None if offline else self._get_autopay_safe(),
+            autopay=self._get_autopay_safe(account_number, allow_network=not offline),
         )
         if offline:
             res["cached_offline"] = True
+        if sync_warning:
+            res["freshness_status"] = freshness_status
+            res["sync_warning"] = sync_warning
         return res
 
-    def explain_balance(self) -> dict[str, Any]:
+    def explain_balance(self, compact: bool = False, refresh: bool = False) -> dict[str, Any]:
         account_number, offline = self._resolve_read_account()
+        freshness_status, sync_warning = self._ensure_fresh(["account", "autopay"], days=14, refresh=refresh)
         acct = self.store.get_account(account_number)
         if acct is None:
             if offline:
                 raise AuthError("Octopus credentials are not configured and no cached data is available for this command.")
             raise NotFoundError(f"Account {account_number} not synced yet. Run 'erniectrl sync' first.")
-        res = self.explainer.explain_balance(acct, autopay=None if offline else self._get_autopay_safe())
+        res = self.explainer.explain_balance(
+            acct,
+            autopay=self._get_autopay_safe(account_number, allow_network=not offline),
+        )
         if offline:
             res["cached_offline"] = True
+        if sync_warning:
+            res["freshness_status"] = freshness_status
+            res["sync_warning"] = sync_warning
         return res
 
-    def explain_bill(self, bill_id: Optional[str] = None) -> dict[str, Any]:
+    def explain_bill(
+        self,
+        bill_id: Optional[str] = None,
+        compact: bool = False,
+        refresh: bool = False,
+    ) -> dict[str, Any]:
         account_number, offline = self._resolve_read_account()
+        freshness_status, sync_warning = self._ensure_fresh(["bills", "tariffs", "autopay"], days=14, refresh=refresh)
         bills = self.store.list_bills(account_number)
         if not bills:
             if offline:
@@ -676,16 +858,25 @@ class ErnieService:
         res = self.explainer.explain_bill(
             target,
             tariffs=self.store.list_tariffs(),
-            autopay=None if offline else self._get_autopay_safe(),
+            autopay=self._get_autopay_safe(account_number, allow_network=not offline),
         )
         if offline:
             res["cached_offline"] = True
+        if sync_warning:
+            res["freshness_status"] = freshness_status
+            res["sync_warning"] = sync_warning
         return res
 
-    def explain_usage(self, period: str = "week") -> dict[str, Any]:
+    def explain_usage(
+        self,
+        period: str = "week",
+        compact: bool = False,
+        refresh: bool = False,
+    ) -> dict[str, Any]:
         days_map = {"day": 1, "week": 7, "month": 30}
         days = days_map.get(period, 7)
         account_number, offline = self._resolve_read_account()
+        freshness_status, sync_warning = self._ensure_fresh(["usage", "tariffs"], days=days, refresh=refresh)
         meters = self.store.list_meter_points(account_number)
         intervals = []
         for meter in meters:
@@ -695,17 +886,23 @@ class ErnieService:
         res = self.explainer.explain_usage(intervals, tariffs=self.store.list_tariffs())
         if offline:
             res["cached_offline"] = True
+        if sync_warning:
+            res["freshness_status"] = freshness_status
+            res["sync_warning"] = sync_warning
         return res
 
-    def explain_tariff(self) -> dict[str, Any]:
+    def explain_tariff(self, compact: bool = False, refresh: bool = False) -> dict[str, Any]:
+        account_number, offline = self._resolve_read_account()
+        freshness_status, sync_warning = self._ensure_fresh(["tariffs"], days=14, refresh=refresh)
         tariffs = self.store.list_tariffs()
-        mode = (self.config.transport or "auto").lower()
-        offline = mode != "mock" and not self.config.has_credentials
         if offline and not tariffs:
             self._require_account_number()
         res = self.explainer.explain_tariff(tariffs)
         if offline:
             res["cached_offline"] = True
+        if sync_warning:
+            res["freshness_status"] = freshness_status
+            res["sync_warning"] = sync_warning
         return res
 
     def opt_in_perk(self, session_id: str) -> dict[str, Any]:
@@ -793,21 +990,62 @@ class ErnieService:
             executor=lambda d: self.transport.execute_mutation(d.mutation_type, d.payload),
         )
 
-    def briefing_weekly(self) -> dict[str, Any]:
+    def briefing_weekly(self, refresh: bool = False) -> dict[str, Any]:
         account_number, offline = self._resolve_read_account()
+        freshness_status, sync_warning = self._ensure_fresh(
+            ["account", "usage", "tariffs", "bills", "perks", "autopay"], days=14, refresh=refresh
+        )
         res = self.briefing.weekly_digest(
             account_number,
-            autopay=None if offline else self._get_autopay_safe(),
+            autopay=self._get_autopay_safe(account_number, allow_network=not offline),
         )
         if offline:
             res["cached_offline"] = True
+        if sync_warning:
+            res["freshness_status"] = freshness_status
+            res["sync_warning"] = sync_warning
         return res
 
-    def briefing_watch(self) -> dict[str, Any]:
+    def briefing_watch(self, refresh: bool = False) -> dict[str, Any]:
         account_number, offline = self._resolve_read_account()
-        res = self.briefing.watch_alerts(account_number)
+        freshness_status, sync_warning = self._ensure_fresh(
+            ["account", "usage", "tariffs", "bills", "perks", "autopay"], days=14, refresh=refresh
+        )
+        autopay = self._get_autopay_safe(account_number, allow_network=not offline)
+        res = self.briefing.watch_alerts(account_number, autopay=autopay)
         if offline:
             res["cached_offline"] = True
+        if sync_warning:
+            res["freshness_status"] = freshness_status
+            res["sync_warning"] = sync_warning
+        return res
+
+    def status(self, refresh: bool = False, compact: bool = False) -> dict[str, Any]:
+        account_number, offline = self._resolve_read_account()
+        scopes = ["account", "usage", "tariffs", "bills", "perks", "autopay"]
+        freshness_status, sync_warning = self._ensure_fresh(scopes, days=14, refresh=refresh)
+        summary = self.explain_summary(compact=compact, refresh=False)
+        autopay = self._get_autopay_safe(account_number, allow_network=False)
+        watch = self.briefing.watch_alerts(account_number, autopay=autopay)
+        open_perks = [serialize(p) for p in self.store.list_perks() if not p.is_claimed]
+        timestamps = {s: self.store.get_sync_timestamp(s) for s in scopes}
+        autopay_health = serialize(autopay) if autopay is not None else None
+        res: dict[str, Any] = {
+            "account_number": account_number,
+            "headline": summary.get("headline", f"Account {account_number}"),
+            "summary": summary,
+            "autopay_health": autopay_health,
+            "alerts": watch.get("alerts", []),
+            "open_perks": open_perks,
+            "freshness": {
+                "status": freshness_status,
+                "timestamps": timestamps,
+            },
+        }
+        if offline:
+            res["cached_offline"] = True
+        if sync_warning:
+            res["sync_warning"] = sync_warning
         return res
 
     def list_audit(self, limit: int = 20) -> list[dict[str, Any]]:

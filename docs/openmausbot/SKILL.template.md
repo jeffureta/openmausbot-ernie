@@ -11,8 +11,9 @@ Use `python3 -m erniectrl.cli --json ...` for all operations:
    - Primary live setup (recommended; `/api-access/` may 404 on newer accounts): `auth login --email user@example.com` (prompts for password or reads `ERNIE_PASSWORD` / `--password-stdin`)
    - Recover an existing Chrome profile session: `auth recover`
    - Alternative API key setup: `auth configure --account A-DEMO0001 --api-key sk_live_DEMO_KEY --transport auto`
-1. **Sync & Explain** (read-only commands fall back to cached SQLite data with `cached_offline: true` when unauthenticated):
-   - `sync --scope all --days 30`
+1. **One-Shot Status & Sync** (read-only commands fall back to cached SQLite data with `cached_offline: true` when unauthenticated):
+   - Default one-shot check: `erniectrl status --json --compact` (returns account, balance, AutoPay health, and freshness in a single compact payload)
+   - Incremental smart-TTL sync: `sync --scope all --days 30` (use `sync --force` to bypass TTL and force a full live refresh)
    - `explain summary` / `explain balance` / `explain bill` / `explain usage --period week` / `explain tariff`
    - `usage graph --period <day|week|month> --fuel <all|elec|gas>` (display `ascii_chart`, summarize `insights.plain_summary`, and share `html_path`)
 2. **Briefings**:

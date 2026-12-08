@@ -32,6 +32,72 @@ def _fmt_gbp(pence: int | float) -> str:
     return f"£{abs(pence) / 100.0:.2f}"
 
 
+def _build_response(
+    headline: str,
+    breakdown: list[str],
+    details: dict[str, Any],
+    compact: bool = False,
+) -> dict[str, Any]:
+    res: dict[str, Any] = {
+        "headline": headline,
+        "breakdown": breakdown,
+        "details": details,
+    }
+    if not compact:
+        res["jargon_glossary"] = dict(JARGON_GLOSSARY)
+    return res
+
+
+def compute_autopay_health(
+    autopay: Optional[AutoPaySchedule],
+    projected_monthly_gbp: float,
+) -> Optional[dict[str, Any]]:
+    """Compare active monthly auto-pay against projected monthly spend (±15% threshold)."""
+    if autopay is None or not autopay.is_active or projected_monthly_gbp <= 0:
+        return None
+    autopay_gbp = round(autopay.amount_pence / 100.0, 2)
+    monthly_diff_gbp = round(autopay_gbp - projected_monthly_gbp, 2)
+    if projected_monthly_gbp > autopay_gbp * 1.15:
+        status = "underpaying"
+        recommendation = (
+            f"Your monthly auto-pay (£{autopay_gbp:.2f}) is below your projected "
+            f"£{projected_monthly_gbp:.2f}/month spend by £{abs(monthly_diff_gbp):.2f}; "
+            "consider increasing it to avoid building debt."
+        )
+    elif projected_monthly_gbp < autopay_gbp * 0.85:
+        status = "building_credit"
+        recommendation = (
+            f"Your monthly auto-pay (£{autopay_gbp:.2f}) is above your projected "
+            f"£{projected_monthly_gbp:.2f}/month spend by £{monthly_diff_gbp:.2f}; "
+            "you are building account credit."
+        )
+    else:
+        status = "healthy"
+        recommendation = (
+            f"Your monthly auto-pay (£{autopay_gbp:.2f}) is well-aligned with your "
+            f"projected £{projected_monthly_gbp:.2f}/month spend."
+        )
+    return {
+        "status": status,
+        "autopay_gbp": autopay_gbp,
+        "projected_monthly_gbp": round(projected_monthly_gbp, 2),
+        "monthly_diff_gbp": monthly_diff_gbp,
+        "recommendation": recommendation,
+    }
+
+
+def _hour_bucket(hour: int) -> str:
+    if hour <= 6:
+        return "overnight"
+    if hour <= 11:
+        return "morning"
+    if hour <= 15:
+        return "afternoon"
+    if hour <= 18:
+        return "evening_peak"
+    return "late_evening"
+
+
 class PlainAmericanExplainer:
     """Translates UK Octopus Energy balances, bills, usage, and tariffs into plain American English."""
 
@@ -39,6 +105,7 @@ class PlainAmericanExplainer:
         self,
         account: AccountSnapshot,
         autopay: Optional[AutoPaySchedule] = None,
+        compact: bool = False,
     ) -> dict[str, Any]:
         """Explain current account balance and monthly auto-pay in plain American English."""
         balance_gbp = _pence_to_gbp(account.balance_pence)
@@ -71,18 +138,14 @@ class PlainAmericanExplainer:
             details["autopay_collection_day"] = autopay.collection_day
             details["autopay_active"] = autopay.is_active
 
-        return {
-            "headline": headline,
-            "breakdown": breakdown,
-            "jargon_glossary": dict(JARGON_GLOSSARY),
-            "details": details,
-        }
+        return _build_response(headline, breakdown, details, compact=compact)
 
     def explain_bill(
         self,
         bill: BillStatement,
         tariffs: Optional[list[TariffAgreement]] = None,
         autopay: Optional[AutoPaySchedule] = None,
+        compact: bool = False,
     ) -> dict[str, Any]:
         """Explain a bill statement in plain American English."""
         amount_gbp = _pence_to_gbp(bill.amount_pence)
@@ -123,17 +186,13 @@ class PlainAmericanExplainer:
                     f"{fuel_label} rate: {t.unit_rate_pence:.2f}p per kWh + {_fmt_gbp(t.standing_charge_pence)} daily base fee."
                 )
 
-        return {
-            "headline": headline,
-            "breakdown": breakdown,
-            "jargon_glossary": dict(JARGON_GLOSSARY),
-            "details": details,
-        }
+        return _build_response(headline, breakdown, details, compact=compact)
 
     def explain_usage(
         self,
         intervals: list[ConsumptionInterval],
         tariffs: Optional[list[TariffAgreement]] = None,
+        compact: bool = False,
     ) -> dict[str, Any]:
         """Explain electricity and gas usage intervals, separating energy used from daily base fees."""
         tariff_by_fuel: dict[FuelType, TariffAgreement] = {
@@ -143,9 +202,29 @@ class PlainAmericanExplainer:
         gas_kwh = sum(i.kwh for i in intervals if i.fuel_type == FuelType.GAS)
 
         daily_kwh: dict[str, float] = defaultdict(float)
+        bucket_kwh: dict[str, float] = {
+            "overnight": 0.0,
+            "morning": 0.0,
+            "afternoon": 0.0,
+            "evening_peak": 0.0,
+            "late_evening": 0.0,
+        }
         for item in intervals:
             day = item.start_at[:10]
             daily_kwh[day] += item.kwh
+            if len(item.start_at) >= 13 and item.start_at[11:13].isdigit():
+                bucket = _hour_bucket(int(item.start_at[11:13]))
+                bucket_kwh[bucket] += item.kwh
+
+        total_kwh = sum(bucket_kwh.values())
+        time_of_day = {
+            name: {
+                "kwh": round(kwh, 2),
+                "share_pct": round((kwh / total_kwh) * 100.0, 1) if total_kwh > 0 else 0.0,
+            }
+            for name, kwh in bucket_kwh.items()
+        }
+        peak_window = max(bucket_kwh, key=lambda k: bucket_kwh[k]) if total_kwh > 0 else ""
 
         days_count = max(len(daily_kwh), 1)
         peak_day = max(daily_kwh, key=lambda d: daily_kwh[d]) if daily_kwh else ""
@@ -176,12 +255,16 @@ class PlainAmericanExplainer:
             f"Gas energy used: {gas_kwh:.2f} kWh ({_fmt_gbp(gas_energy_pence)}) + {_fmt_gbp(gas_base_pence)} daily base fee.",
             f"Estimated monthly run-rate: £{estimated_monthly_gbp:.2f} based on your recent daily average.",
         ]
+        if time_of_day["evening_peak"]["share_pct"] > 30.0:
+            breakdown.append(
+                f"Peak-shifting tip: {time_of_day['evening_peak']['share_pct']:.1f}% of your usage is during "
+                "evening peak (4pm–7pm); shifting appliances to overnight or morning can lower costs."
+            )
 
-        return {
-            "headline": headline,
-            "breakdown": breakdown,
-            "jargon_glossary": dict(JARGON_GLOSSARY),
-            "details": {
+        return _build_response(
+            headline,
+            breakdown,
+            {
                 "days_count": days_count,
                 "electricity_kwh": round(elec_kwh, 2),
                 "gas_kwh": round(gas_kwh, 2),
@@ -191,18 +274,25 @@ class PlainAmericanExplainer:
                 "estimated_monthly_run_rate_gbp": estimated_monthly_gbp,
                 "total_estimated_cost_gbp": _pence_to_gbp(total_pence),
                 "anomaly_flags": anomalies,
+                "time_of_day": time_of_day,
+                "peak_window": peak_window,
             },
-        }
+            compact=compact,
+        )
 
-    def explain_tariff(self, tariffs: list[TariffAgreement]) -> dict[str, Any]:
+    def explain_tariff(
+        self,
+        tariffs: list[TariffAgreement],
+        compact: bool = False,
+    ) -> dict[str, Any]:
         """Explain tariff rates and fees in plain American English."""
         if not tariffs:
-            return {
-                "headline": "No active rate plans found.",
-                "breakdown": [],
-                "jargon_glossary": dict(JARGON_GLOSSARY),
-                "details": {"tariffs": []},
-            }
+            return _build_response(
+                "No active rate plans found.",
+                [],
+                {"tariffs": []},
+                compact=compact,
+            )
 
         headline = f"You have {len(tariffs)} active energy rate plan(s)."
         breakdown: list[str] = []
@@ -226,12 +316,7 @@ class PlainAmericanExplainer:
                 }
             )
 
-        return {
-            "headline": headline,
-            "breakdown": breakdown,
-            "jargon_glossary": dict(JARGON_GLOSSARY),
-            "details": {"tariffs": tariff_details},
-        }
+        return _build_response(headline, breakdown, {"tariffs": tariff_details}, compact=compact)
 
     def explain_summary(
         self,
@@ -240,6 +325,7 @@ class PlainAmericanExplainer:
         tariffs: list[TariffAgreement],
         bills: list[BillStatement],
         autopay: Optional[AutoPaySchedule] = None,
+        compact: bool = False,
     ) -> dict[str, Any]:
         """Produce a complete plain American English summary of the account."""
         balance_res = self.explain_balance(account, autopay)
@@ -259,9 +345,12 @@ class PlainAmericanExplainer:
             details["latest_bill_gbp"] = bill_res["details"]["amount_gbp"]
             details["latest_bill_id"] = latest_bill.statement_id
 
-        return {
-            "headline": headline,
-            "breakdown": breakdown,
-            "jargon_glossary": dict(JARGON_GLOSSARY),
-            "details": details,
-        }
+        autopay_health = compute_autopay_health(
+            autopay,
+            usage_res["details"]["estimated_monthly_run_rate_gbp"],
+        )
+        if autopay_health is not None:
+            details["autopay_health"] = autopay_health
+            breakdown.append(autopay_health["recommendation"])
+
+        return _build_response(headline, breakdown, details, compact=compact)
