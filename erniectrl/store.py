@@ -18,10 +18,13 @@ from erniectrl.models import (
     DraftStatus,
     FuelType,
     GuardrailError,
+    HeaterSnapshot,
     MeterPoint,
     MutationType,
     NotFoundError,
     PerkOffer,
+    SavingSessionRun,
+    SavingSessionRunStatus,
     TariffAgreement,
 )
 
@@ -139,6 +142,16 @@ class SQLiteStore:
                 amount_pence INTEGER NOT NULL,
                 collection_day INTEGER NOT NULL,
                 is_active INTEGER NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS saving_session_runs (
+                session_id TEXT PRIMARY KEY,
+                start_at TEXT NOT NULL,
+                end_at TEXT NOT NULL,
+                status TEXT NOT NULL,
+                snapshots_json TEXT NOT NULL,
+                notes TEXT NOT NULL,
                 updated_at TEXT NOT NULL
             );
 
@@ -678,3 +691,83 @@ class SQLiteStore:
             return None
         val = state.get("synced_at")
         return str(val) if val is not None else None
+
+    def upsert_saving_session_run(self, run: SavingSessionRun) -> None:
+        now = run.updated_at or _utc_now()
+        snapshots_payload = [
+            {
+                "device_sn": s.device_sn,
+                "name": s.name,
+                "power_on": s.power_on,
+                "mode": s.mode,
+                "target_temp_c": s.target_temp_c,
+                "heat_level": s.heat_level,
+                "captured_at": s.captured_at,
+            }
+            for s in run.snapshots
+        ]
+        self.conn.execute(
+            """
+            INSERT INTO saving_session_runs (
+                session_id, start_at, end_at, status, snapshots_json, notes, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(session_id) DO UPDATE SET
+                start_at = excluded.start_at,
+                end_at = excluded.end_at,
+                status = excluded.status,
+                snapshots_json = excluded.snapshots_json,
+                notes = excluded.notes,
+                updated_at = excluded.updated_at
+            """,
+            (
+                run.session_id,
+                run.start_at,
+                run.end_at,
+                run.status.value,
+                json.dumps(snapshots_payload),
+                run.notes,
+                now,
+            ),
+        )
+        self.conn.commit()
+
+    def get_saving_session_run(self, session_id: str) -> Optional[SavingSessionRun]:
+        row = self.conn.execute(
+            "SELECT * FROM saving_session_runs WHERE session_id = ?",
+            (session_id,),
+        ).fetchone()
+        if row is None:
+            return None
+        return self._row_to_saving_session_run(row)
+
+    def list_saving_session_runs(self, limit: int = 50) -> list[SavingSessionRun]:
+        rows = self.conn.execute(
+            "SELECT * FROM saving_session_runs ORDER BY start_at DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+        return [self._row_to_saving_session_run(r) for r in rows]
+
+    @staticmethod
+    def _row_to_saving_session_run(row: sqlite3.Row) -> SavingSessionRun:
+        raw_snaps = json.loads(row["snapshots_json"])
+        snapshots = [
+            HeaterSnapshot(
+                device_sn=s["device_sn"],
+                name=s["name"],
+                power_on=bool(s["power_on"]),
+                mode=str(s["mode"]),
+                target_temp_c=int(s["target_temp_c"]),
+                heat_level=int(s["heat_level"]),
+                captured_at=str(s.get("captured_at") or ""),
+            )
+            for s in raw_snaps
+        ]
+        return SavingSessionRun(
+            session_id=row["session_id"],
+            start_at=row["start_at"],
+            end_at=row["end_at"],
+            status=SavingSessionRunStatus(row["status"]),
+            snapshots=snapshots,
+            updated_at=row["updated_at"],
+            notes=row["notes"],
+        )

@@ -20,6 +20,10 @@ This document defines the canonical domain entities and plain-English terminolog
 - **ActionDraft** (`ActionDraft`): A staged, human-reviewable mutation proposal (`D-001`, `D-002`, ...) with `status` (`pending`, `approved`, `rejected`, `executed`, `failed`) and a unique `idempotency_key`.
 - **AuditEntry** (`AuditEntry`): An immutable, append-only log record of every guardrail decision, draft transition, or direct harmless perk execution.
 - **PlainEnglishBriefing**: A concise, jargon-free summary of account status, usage, bills, and pending drafts translated for everyday understanding.
+- **DreoHeater** (`DreoHeater`): A Wi-Fi-connected Dreo Smart PTC Fan Heater (e.g., Atom One S `DR-HSH004S`) with `device_sn`, `name`, `model`, `power_on`, `mode` (`power_heat`, `eco`, `fan_only`), `target_temp_c`, `heat_level` (`1..3`), and `is_online`.
+- **HeaterSnapshot** (`HeaterSnapshot`): A point-in-time capture of a `DreoHeater`'s state taken immediately before a Saving Session shutoff so it can be restored accurately afterward (or skipped if manually overridden mid-session).
+- **SavingSessionWindow** (`SavingSessionWindow`): An Octopus Energy Saving Session event with `session_id`, `title`, `start_at`, `end_at`, `is_opted_in`, and optional `reward_points`.
+- **SavingSessionRun** (`SavingSessionRun`): Persistent SQLite state tracking Ernie's autonomous execution for a `SavingSessionWindow` (`scheduled`, `active`, `restored`, `skipped`, `failed`) along with its `HeaterSnapshot` records.
 
 ## UK -> US Energy Glossary
 

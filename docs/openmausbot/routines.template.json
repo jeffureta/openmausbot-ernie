@@ -11,6 +11,12 @@
       "schedule": "0 */6 * * *",
       "command": "python3 -m erniectrl.cli --json sync --scope usage,perks --days 2 && python3 -m erniectrl.cli --json briefing watch",
       "description": "Check for usage spikes and open Saving Sessions"
+    },
+    {
+      "id": "ernie-saving-sessions-dreo",
+      "schedule": "*/5 * * * *",
+      "command": "python3 -m erniectrl.cli --json saving-sessions run",
+      "description": "Idempotent Saving Session tick: auto-opt-in, turn off Dreo DR-HSH004S heaters during window, and restore pre-session state afterward"
     }
   ]
 }
