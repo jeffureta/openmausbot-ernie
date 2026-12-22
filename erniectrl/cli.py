@@ -199,6 +199,23 @@ def _build_parser() -> argparse.ArgumentParser:
     perks_opt.add_argument("session_id")
     perks_sub.add_parser("wheel-spin", help="Spin the Wheel of Fortune")
 
+    # dreo
+    dreo_p = sub.add_parser("dreo", help="Dreo smart heater commands")
+    dreo_sub = dreo_p.add_subparsers(dest="dreo_cmd", required=True)
+    dreo_cfg = dreo_sub.add_parser("configure", help="Configure Dreo Cloud credentials")
+    dreo_cfg.add_argument("--email", required=True)
+    dreo_cfg.add_argument("--region", choices=["EU", "UK", "US"], default="EU")
+    dreo_cfg.add_argument("--transport", choices=["auto", "cloud", "mock"], default="auto")
+    dreo_sub.add_parser("status", help="Show Dreo heater status")
+
+    # saving-sessions
+    ss_p = sub.add_parser("saving-sessions", help="Autonomous Saving Session heater automation")
+    ss_sub = ss_p.add_subparsers(dest="saving_sessions_cmd", required=True)
+    ss_sub.add_parser("status", help="Show Saving Session runs and heater states")
+    ss_run = ss_sub.add_parser("run", help="Run one idempotent Saving Session reconciliation tick")
+    ss_run.add_argument("--now", default=None, help="Override current UTC timestamp (ISO-8601)")
+    ss_run.add_argument("--dry-run", action="store_true", help="Evaluate actions without changing heaters")
+
     # meter
     meter_p = sub.add_parser("meter", help="Meter reading commands")
     meter_sub = meter_p.add_subparsers(dest="meter_cmd", required=True)
@@ -383,6 +400,42 @@ def _dispatch(args: argparse.Namespace, service: ErnieService) -> Any:
         if args.perks_cmd == "opt-in":
             return service.opt_in_perk(args.session_id)
         return service.wheel_spin()
+    if cmd == "dreo":
+        from dataclasses import asdict
+        from erniectrl.config import save_config
+        from erniectrl.saving_sessions import build_dreo_transport
+
+        if args.dreo_cmd == "configure":
+            service.config.dreo_email = args.email
+            service.config.dreo_region = args.region
+            service.config.dreo_transport = args.transport
+            save_config(service.config)
+            return {
+                "dreo_email": service.config.dreo_email,
+                "dreo_region": service.config.dreo_region,
+                "dreo_transport": service.config.dreo_transport,
+            }
+        dreo = build_dreo_transport(service.config)
+        return [asdict(h) for h in dreo.list_heaters()]
+    if cmd == "saving-sessions":
+        from erniectrl.saving_sessions import (
+            SavingSessionController,
+            build_dreo_transport,
+            parse_iso_utc,
+            parse_saving_session_windows,
+        )
+
+        dreo = build_dreo_transport(service.config)
+        controller = SavingSessionController(
+            store=service.store,
+            dreo_transport=dreo,
+            fetch_windows=lambda: parse_saving_session_windows(service.store.list_perks()),
+            opt_in_callback=service.opt_in_perk,
+        )
+        if args.saving_sessions_cmd == "status":
+            return controller.status()
+        now_dt = parse_iso_utc(args.now) if args.now else None
+        return controller.tick(now=now_dt, dry_run=bool(args.dry_run))
     if cmd == "meter":
         return service.draft_meter_reading(args.fuel, args.value)
     if cmd == "autopay":

@@ -31,6 +31,11 @@ class ErnieConfig:
     electricity_serial: str = ""
     gas_mprn: str = ""
     gas_serial: str = ""
+    dreo_email: str = ""
+    dreo_password: str = ""
+    dreo_token: str = ""
+    dreo_region: str = "EU"
+    dreo_transport: str = "auto"
 
     def __post_init__(self) -> None:
         if isinstance(self.data_dir, str):
@@ -159,6 +164,19 @@ def load_config(
         gas_serial=str(
             environ.get("ERNIE_GAS_SERIAL") or file_data.get("gas_serial") or ""
         ),
+        dreo_email=str(
+            environ.get("ERNIE_DREO_EMAIL") or file_data.get("dreo_email") or ""
+        ),
+        dreo_password=str(environ.get("ERNIE_DREO_PASSWORD") or ""),
+        dreo_token=str(
+            environ.get("ERNIE_DREO_TOKEN") or file_data.get("dreo_token") or ""
+        ),
+        dreo_region=str(
+            environ.get("ERNIE_DREO_REGION") or file_data.get("dreo_region") or "EU"
+        ),
+        dreo_transport=str(
+            environ.get("ERNIE_DREO_TRANSPORT") or file_data.get("dreo_transport") or "auto"
+        ),
     )
 
 
@@ -168,6 +186,7 @@ def save_config(config: ErnieConfig, path: Optional[Path | str] = None) -> Path:
     target.parent.mkdir(parents=True, exist_ok=True)
     payload = asdict(config)
     payload.pop("password", None)
+    payload.pop("dreo_password", None)
     payload["data_dir"] = str(config.data_dir)
     payload["profile_dir"] = str(config.profile_dir) if config.profile_dir is not None else None
     target.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")

@@ -28,6 +28,7 @@ class MutationType(str, Enum):
     TARIFF_SWITCH = "tariff_switch"
     PERK_OPT_IN = "perk_opt_in"
     WHEEL_SPIN = "wheel_spin"
+    HEATER_CONTROL = "heater_control"
 
 
 class TransportMode(str, Enum):
@@ -197,3 +198,55 @@ class UsageGraphResult:
 
     draft_id: Optional[str] = None
     created_at: str = ""
+
+
+class SavingSessionRunStatus(str, Enum):
+    SCHEDULED = "scheduled"
+    ACTIVE = "active"
+    RESTORED = "restored"
+    SKIPPED = "skipped"
+    FAILED = "failed"
+
+
+@dataclass
+class DreoHeater:
+    device_sn: str
+    name: str
+    model: str = "DR-HSH004S"
+    power_on: bool = False
+    mode: str = "eco"  # "power_heat", "eco", "fan_only"
+    target_temp_c: int = 21
+    heat_level: int = 2  # 1..3 for power_heat
+    is_online: bool = True
+
+
+@dataclass
+class HeaterSnapshot:
+    device_sn: str
+    name: str
+    power_on: bool
+    mode: str
+    target_temp_c: int
+    heat_level: int
+    captured_at: str = ""
+
+
+@dataclass
+class SavingSessionWindow:
+    session_id: str
+    title: str
+    start_at: str
+    end_at: str
+    is_opted_in: bool = False
+    reward_points: int = 0
+
+
+@dataclass
+class SavingSessionRun:
+    session_id: str
+    start_at: str
+    end_at: str
+    status: SavingSessionRunStatus = SavingSessionRunStatus.SCHEDULED
+    snapshots: list[HeaterSnapshot] = field(default_factory=list)
+    updated_at: str = ""
+    notes: str = ""
